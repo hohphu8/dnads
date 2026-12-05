@@ -1,0 +1,5 @@
+dataset,raw_mib,snapshot_mib,compression_x,save_ms,load_ms,unique_dir_nodes,unique_regions
+redis_tokens_500,73.4882,6.9271,10.61,23.15,22.46,329,2436
+tree_10k_100k,3814.6973,9.3386,408.49,87.70,85.10,29987,119554
+bitset_100k_1m,11920.9290,26.9313,442.64,589.73,383.00,462716,397601
+wal_10k_8edits,0,0.7629,0,4.57,36.24,0,0
