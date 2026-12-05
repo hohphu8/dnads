@@ -46,9 +46,12 @@ jobs:
           cargo build --release --lib
           python3 python/test_dnads.py
 
-      - name: Smoke-test dnads-git CLI
+      - name: Smoke-test dnads and dnads-git CLIs
         run: |
-          cargo build --release --bin dnads-git
+          cargo build --release --bin dnads --bin dnads-git
+          ./target/release/dnads import git . --max 50 --out /tmp/ci_repo.dnad
+          ./target/release/dnads stats /tmp/ci_repo.dnad
+          ./target/release/dnads anomaly /tmp/ci_repo.dnad --top 3
           ./target/release/dnads-git stats . --max 50
           ./target/release/dnads-git drift . --max 50 --top 5
           ./target/release/dnads-git radar . HEAD --max 50 --top 5

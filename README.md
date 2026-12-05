@@ -6,7 +6,37 @@ Difference-Native Algebraic Data Structures in Rust (zero external dependencies)
 
 `dnads` stores persistent, branching high-dimensional vectors and bitsets as structural deltas, and runs exact linear-algebraic and set queries (`dot`, `distance_squared`, `cosine`, `hamming_distance`, `jaccard`, `top_k_cosine`, `top_k_jaccard`, `exact_centroid`, `exact_gram_matrix`) directly over those deltas without decompressing snapshots first.
 
-The repository includes the library (`dnads`), a standalone Git history analyzer (`dnads-git`), all historical research baselines (CK1 through CK11), and the raw benchmark CSVs and notes in [PAPER.md](PAPER.md).
+The repository includes the library (`dnads`), the universal CLI (`dnads`), a specialized Git analyzer (`dnads-git`), a zero-dependency Python binding (`python/dnads.py`), all historical research baselines (CK1 through CK11), and the raw benchmark CSVs and notes in [PAPER.md](PAPER.md).
+
+## Universal `dnads` CLI (CSV, JSONL, Git, Vector & Bitset Spaces)
+
+`dnads` stores any evolving or branching dataset (time-series finance, ML features, simulation/agent trees, audience bitsets, or Git history) inside a self-contained `.dnad` space file and provides a shared set of exact query and analytics commands:
+
+```bash
+RUSTFLAGS="-C target-cpu=native" cargo install --path . --bin dnads
+
+# 1. Create or import into a .dnad space (vector or bitset)
+dnads init       sim.dnad --kind vector --dim 10000 --label root
+dnads import csv prices.csv --out market.dnad --label-col date --note-col note
+dnads import jsonl states.jsonl --out agent.dnad
+dnads import git /path/to/repo --out repo.dnad --kind bitset --max 2000
+
+# 2. Mutate, inspect, and view branching trees
+dnads stats      market.dnad
+dnads list       agent.dnad --tree
+dnads fork       agent.dnad root --label branch_a --set gold=500 --set hp=80
+dnads inspect    market.dnad latest --top 10
+
+# 3. Compare, lineage, trajectory, search, anomaly, centroid, and Gram matrix
+dnads compare    market.dnad 2026-11-03 2026-11-04 --top-diffs 5
+dnads lineage    agent.dnad branch_a branch_b
+dnads trajectory market.dnad latest
+dnads drift      market.dnad --top 10
+dnads anomaly    market.dnad --top 5 --mode centroid
+dnads search     market.dnad --query BTC=69000,ETH=2150 --top 5
+dnads centroid   market.dnad --top 10 --save-as week_mean
+dnads gram       market.dnad --last 8 --metric cosine --out gram.csv
+```
 
 ## Try `dnads-git` on any local Git repository
 
@@ -119,6 +149,7 @@ let jaccard = s0.jaccard(&s1);
 | `dnads::batch` | `BatchSearchEngine`: DAG-memoized 1-vs-K exact `score_all_dot`, `top_k_cosine` (single- and multi-threaded via `std::thread::scope`), `exact_centroid`, and `exact_gram_matrix`. |
 | `dnads::bitset` | `BitDeltaSet` and `BitBatchEngine`: exact integer Boolean XOR-delta algebra (`\|A ∩ B\| = (\|A\| + \|B\| - \|Δ_A ⊕ Δ_B\|) / 2`), plus `DenseBitset` and `RoaringCowBitmap` competitors. |
 | `dnads::storage` | Pointer-deduplicated binary DAG snapshots (`DNAD` format with FNV-1a-64 checksum, preserving `Arc::ptr_eq` sharing on reload) and append-only `DeltaWalWriter` / `replay_delta_wal` / `replay_delta_wal_recover`. |
+| `dnads::space` | `DnadsSpace`: universal single-file `.dnad` container (`DSPC` v1) combining `AdaptiveV2` / `BitDeltaSet` DAGs with version labels, parent lineage, named dimensions, and analytics powering the global `dnads` CLI. |
 | `dnads::ffi` | Zero-dependency C-ABI (`cdylib`) exports for `AdaptiveV2`, `LineageBridge`, `BatchSearchEngine`, `BitDeltaSet`, and snapshots, paired with [python/dnads.py](python/dnads.py). |
 | `single_base`, `apt`, `fractal`, `pad`, `adaptive`, `bridge`, `baselines_ck6` | Frozen research checkpoints (CK1-CK6) kept intact as reproducible baselines. |
 

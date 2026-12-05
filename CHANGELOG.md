@@ -2,6 +2,16 @@
 
 All notable changes to `dnads` are recorded here.
 
+## [1.2.0] - 2026-12-05
+
+### Added
+- `dnads::space` (`src/space.rs`): `DnadsSpace` universal single-file container (`DSPC` v1) unifying `AdaptiveV2` vectors and `BitDeltaSet` bitsets with version labels, parent lineage (chains or branching trees), named dimensions, notes, and DAG-deduplicated persistence.
+- Global `dnads` CLI (`src/bin/dnads.rs`) supporting domain-agnostic workflows:
+  - Creation & importers: `init`, `import csv`, `import jsonl`, `import git`.
+  - Inspection & mutation: `stats`, `list` (with `--tree`), `inspect`, `fork` (`--set` / `--flip`), `export`.
+  - Comparison & analytics: `compare` (`--top-diffs`), `lineage` (LCA), `trajectory`, `drift`, `search` (by version or external `--query`), `centroid` (`--save-as`), `anomaly` (`centroid` or `parent` z-score), `gram` (`cosine` / `dot` / `l2` / `jaccard` with CSV export).
+- Integration tests in `tests/space_correctness.rs`.
+
 ## [1.1.0] - 2026-12-05
 
 ### Added
