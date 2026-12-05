@@ -1,0 +1,13 @@
+workload,structure,build_ms,near_ns,far_ns,rand200_ns,top10_1t_ms,top10_4t_ms
+redis_files_2000,DenseBitset,0.745,16.30,16.00,35.02,0.0791,0
+redis_files_2000,RoaringCowBitmap,1.600,9.30,1463.86,1365.39,5.8009,0
+redis_files_2000,BitDeltaSet,1.006,6.23,4.27,91.24,0.0625,0.3397
+10k_1m_tree_50pct,DenseBitset,1125.169,4459.00,4874.04,15961.31,92.5268,0
+10k_1m_tree_50pct,RoaringCowBitmap,276.232,4902.33,4650.31,16228.33,104.6558,0
+10k_1m_tree_50pct,BitDeltaSet,22.027,218.55,4.31,457.34,8.2126,6.4340
+10k_1m_linear_50pct,DenseBitset,105.727,4793.36,4961.52,15520.46,89.4590,0
+10k_1m_linear_50pct,RoaringCowBitmap,49.741,1093.41,4845.99,18969.50,62.0207,0
+10k_1m_linear_50pct,BitDeltaSet,26.576,243.17,3.94,73739.33,21.2370,8.7722
+100k_1m_tree_50pct,BitDeltaSet,197.786,0,0,1133.51,122.7945,96.5605
+ultrasparse_indep_1k,RoaringCowBitmap,24.617,0,0,1006.73,0,0
+ultrasparse_indep_1k,BitDeltaSet,30.023,0,0,1195.72,0,0
