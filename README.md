@@ -1,0 +1,153 @@
+# dnads
+
+Difference-Native Algebraic Data Structures in Rust (zero external dependencies).
+
+`dnads` stores persistent, branching high-dimensional vectors and bitsets as structural deltas, and runs exact linear-algebraic and set queries (`dot`, `distance_squared`, `cosine`, `hamming_distance`, `jaccard`, `top_k_cosine`, `top_k_jaccard`, `exact_centroid`, `exact_gram_matrix`) directly over those deltas without decompressing snapshots first.
+
+The repository includes the library (`dnads`), a standalone Git history analyzer (`dnads-git`), all historical research baselines (CK1 through CK11), and the raw benchmark CSVs and notes in [PAPER.md](PAPER.md).
+
+## Try `dnads-git` on any local Git repository
+
+`dnads-git` indexes a local Git repository (working tree or bare repo) into a `BitDeltaSet` (exact file-set per commit) and an `AdaptiveV2` footprint vector, then runs drift analysis, commit comparison, 1-vs-K historical search, and DAG-deduplicated disk snapshots.
+
+```bash
+RUSTFLAGS="-C target-cpu=native" cargo build --release --bin dnads-git
+
+# Overview, span drift, and DAG compression ratio
+./target/release/dnads-git stats /path/to/repo --max 2000
+
+# Top highest-drift commits + automatic detection of exact file-set reverts
+./target/release/dnads-git drift /path/to/repo --max 2000 --top 10
+
+# Compare any two commits or tags
+./target/release/dnads-git compare /path/to/repo HEAD~500 HEAD --max 2000
+
+# Exact 1-vs-K historical similarity search (footprint cosine + file-set Jaccard)
+./target/release/dnads-git search /path/to/repo HEAD --max 2000 --top 5
+
+# Export verified DAG snapshot to disk
+./target/release/dnads-git snapshot /path/to/repo --out repo.dnad --max 2000
+```
+
+Sample run on 2,000 commits of `redis/redis`:
+- DNADS build time: `2.72 ms` for all 2,000 versions (`BitDeltaSet` snapshot: `64.6 KiB`, `7.8x` smaller than raw).
+- `drift` across 2,000 commits: `2.26 ms` (surfaces major refactors and detects accidental temp-file commit/revert pairs automatically).
+- `compare HEAD~500 HEAD`: `8.93 us`.
+- `search HEAD` (1-vs-2000 exact): `1.41 ms` (cosine) / `0.097 ms` (file-set Jaccard).
+
+## Library Quick Start
+
+```rust
+use dnads::{
+    AdaptiveV2, AlgebraVec, BatchSearchEngine, BitDeltaSet, LineageBridge,
+    save_adaptive_v2_snapshot, load_adaptive_v2_snapshot,
+};
+
+// 1. Create a shared base vector and fork in O(1).
+let base = vec![1.0f32; 16_384];
+let root = AdaptiveV2::from_slice(&base);
+let mut a = root.fork();
+let mut b = root.fork();
+a.set(42, 3.5);
+b.set(12_000, -2.0);
+
+// 2. Exact pairwise algebra without scanning all 16,384 coordinates.
+let dot = a.dot(&b);
+let l2_sq = a.distance_squared(&b); // Direct subtree L2 (zero cancellation)
+let cos = a.cosine(&b);
+
+// 3. Multi-hop cross-base algebra via LCA LineageBridge (with cancellation guard).
+let mut bridge = LineageBridge::new(1024);
+let rebased = bridge.rebase_with_bridge(&b);
+let mut c = rebased.fork();
+c.set(100, 5.0);
+let cross_dot = bridge.dot(&a, &c);
+let cross_l2 = bridge.distance_squared(&a, &c);
+
+// 4. Exact 1-vs-K Top-K cosine search over a collection of versions.
+let versions = [&root, &a, &b];
+let query = vec![0.5f32; 16_384];
+let top = BatchSearchEngine::top_k_cosine(&query, &versions, 2);
+
+// 5. Bit-packed exact XOR-delta sets (exact Hamming, intersection, Jaccard).
+let mut s0 = BitDeltaSet::from_words(65_536, &vec![0xAAAA_AAAA_AAAA_AAAAu64; 1024]);
+let mut s1 = s0.fork();
+s1.flip(123);
+let jaccard = s0.jaccard(&s1);
+```
+
+## Modules
+
+| Module | What it does |
+|---|---|
+| `dnads::adaptive_v2` | `AdaptiveV2`: 16-way compressed bitmap trie (`ThinDirNode`), 4-state adaptive regions (`Shared \| Sparse \| Split \| DenseOverlay`), shared-subtree cancellation, and direct zero-cancellation L2. |
+| `dnads::lineage` | `LineageBridge`: cross-base `dot` and `distance_squared` over arbitrary-depth base trees using LCA sparse path composition, `Arc::ptr_eq` chunk skipping, bounded dense LRU fallback, and automatic cancellation guard. |
+| `dnads::batch` | `BatchSearchEngine`: DAG-memoized 1-vs-K exact `score_all_dot`, `top_k_cosine` (single- and multi-threaded via `std::thread::scope`), `exact_centroid`, and `exact_gram_matrix`. |
+| `dnads::bitset` | `BitDeltaSet` and `BitBatchEngine`: exact integer Boolean XOR-delta algebra (`\|A ∩ B\| = (\|A\| + \|B\| - \|Δ_A ⊕ Δ_B\|) / 2`), plus `DenseBitset` and `RoaringCowBitmap` competitors. |
+| `dnads::storage` | Pointer-deduplicated binary DAG snapshots (`DNAD` format with FNV-1a-64 checksum, preserving `Arc::ptr_eq` sharing on reload) and append-only `DeltaWalWriter` / `replay_delta_wal` / `replay_delta_wal_recover`. |
+| `single_base`, `apt`, `fractal`, `pad`, `adaptive`, `bridge`, `baselines_ck6` | Frozen research checkpoints (CK1-CK6) kept intact as reproducible baselines. |
+
+## Where it fits (and where it does not)
+
+| Workload | Recommendation | Measured data |
+|---|---|---|
+| Branching world-states / tree search / MCTS (large shared state + local edits) | Use `AdaptiveV2` + `BatchSearchEngine` | `2.22 MiB` heap (`430x` < Dense), `12.3x` faster random pairs than APT (`CK6-C`); `100K x 1M` Top-10 search in `59.1 ms` using `57.4 MiB` (`CK9`) |
+| Temporal dense feature stores (periodic snapshots + Zipfian drift) | Use `AdaptiveV2` + `LineageBridge` | `335x` less RAM than Dense, `2.09x` faster random pairs than APT (`CK6-B`); `10.9x-15.2x` faster cold multi-hop cross-base queries vs CK5 (`CK8-B`) |
+| Evolving repo / codebase token vectors (real `redis/redis` Git history, 37% drift) | Use `AdaptiveV2` (`DenseOverlay`) | `7.61 MiB` heap (< APT `8.68 MiB`, no manual rebase), `1.26 us` near dot (`16.4x` faster than CK4.5), `6.93 MiB` on disk (`CK8-A`, `CK11`) |
+| Versioned dense/semi-dense bitsets (audience sets, permissions, repo file-sets) | Use `BitDeltaSet` + `BitBatchEngine` | `4.4x-42.8x` smaller heap and `15x-35.5x` faster random-pair Jaccard than `RoaringCowBitmap`; `100K x 1M` fits in `68.6 MiB` RAM / `26.9 MiB` on disk (`CK10`, `CK11`) |
+| Ultra-sparse independent vectors over a zero base (e.g., TF-IDF, NNZ << N) | Do not use DNADS; use `SortedSparseVec` / inverted index | `SortedSparseVec` wins RAM (`2.01` vs `2.44 MiB`), build (`3.3x`), and queries (`1.5x`) (`CK6-D`) |
+| Ultra-sparse independent bitsets over a zero base (e.g., 100 ones in 1M bits) | Do not use `BitDeltaSet`; use `RoaringCowBitmap` | `RoaringCowBitmap` wins heap (`0.98` vs `5.77 MiB`, `5.88x`) and Jaccard latency (`1.01` vs `1.20 us`) (`CK10`) |
+| Unreused independent dense base pairs | Do not use DNADS; use batched dense / BLAS | Lower bound is Omega(N); LRU bridge cache thrashes below 50% budget (`CK5`) |
+
+## Running tests and benchmarks
+
+Compile with `-C target-cpu=native` so AVX2/FMA and POPCNT instructions match the published measurements.
+
+```bash
+# Run all 23 correctness tests + doc-tests
+RUSTFLAGS="-C target-cpu=native" cargo test --release
+
+# CK3.5: 245-cell frontier, cold-cache audit (>10x LLC), APT sweep
+RUSTFLAGS="-C target-cpu=native" cargo run --release --bin frontier
+
+# CK4: 200 -> 100,000 retained versions across 4 PAD layouts
+RUSTFLAGS="-C target-cpu=native" cargo run --release --bin ck4_bench
+
+# CK4.5: pure-allocator latency (10K -> 10M dims) + dedicated 100K memory binary
+RUSTFLAGS="-C target-cpu=native" cargo run --release --bin ck45_memory
+RUSTFLAGS="-C target-cpu=native" cargo run --release --bin ck45_latency
+
+# CK5: cross-base ABB, budget frontier, cancellation audit
+RUSTFLAGS="-C target-cpu=native" cargo run --release --bin ck5_bench
+RUSTFLAGS="-C target-cpu=native" cargo run --release --bin ck5_audit
+
+# CK6: real Redis Git data + modeled workloads + falsification test
+RUSTFLAGS="-C target-cpu=native" cargo run --release --bin ck6_memory
+RUSTFLAGS="-C target-cpu=native" cargo run --release --bin ck6_latency
+
+# CK8: DenseOverlay on Redis Git + 20-hop LCA sweep + memory audit
+RUSTFLAGS="-C target-cpu=native" cargo run --release --bin ck8_memory
+RUSTFLAGS="-C target-cpu=native" cargo run --release --bin ck8_bench
+
+# CK9: 1-vs-10K/100K exact Top-10 cosine search, centroid, Gram matrix
+RUSTFLAGS="-C target-cpu=native" cargo run --release --bin ck9_bench
+
+# CK10: BitDeltaSet vs RoaringCowBitmap & DenseBitset
+RUSTFLAGS="-C target-cpu=native" cargo run --release --bin ck10_memory
+RUSTFLAGS="-C target-cpu=native" cargo run --release --bin ck10_bench
+
+# CK11: DAG disk snapshots + streaming DeltaWal
+RUSTFLAGS="-C target-cpu=native" cargo run --release --bin ck11_bench
+```
+
+## Notes and reports
+
+- [DESIGN.md](DESIGN.md) - initial architecture notes (CK0)
+- [RESULTS_CK35.md](RESULTS_CK35.md) - 245-cell frontier and cold-cache audit (CK3.5)
+- [RESULTS_CK4.md](RESULTS_CK4.md) - 100K-version PAD directory evaluation (CK4)
+- [RESULTS_CK45.md](RESULTS_CK45.md) - adaptive recursive regions and direct L2 (CK4.5)
+- [RESULTS_CK5.md](RESULTS_CK5.md) - cross-base bridge and budget frontier (CK5)
+- [RESULTS_CK6.md](RESULTS_CK6.md) - real Redis Git validation and falsification tests (CK6/6.5)
+- [RESULTS_CK8_CK9.md](RESULTS_CK8_CK9.md) - DenseOverlay, multi-hop LCA, and 1-vs-K batch search (CK8/CK9)
+- [RESULTS_CK10_CK11.md](RESULTS_CK10_CK11.md) - BitDeltaSet vs Roaring CoW and DAG disk storage (CK10/CK11)
+- [PAPER.md](PAPER.md) - consolidated technical write-up
