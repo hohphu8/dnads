@@ -1,19 +1,23 @@
 //! `dnads-git`: Git Evolution Analyzer powered by DNADS v1.0
 //!
-//! Works directly on ANY local Git repository (working tree or bare repo) with zero external
-//! dependencies. Extracts commit history into:
+//! Works directly on ANY local Git repository (working tree, bare repo, or blobless partial clone)
+//! with zero external dependencies. Extracts commit history into:
 //!   - `BitDeltaSet` (CK10): exact file-set presence at every commit
-//!   - `AdaptiveV2` (CK8-A): exact file-footprint vector (KB/line delta) at every commit
+//!   - `AdaptiveV2` (CK8-A): cumulative file-churn / activity footprint vector at every commit
 //!   - `BatchSearchEngine` / `BitBatchEngine` (CK9/CK10): 100%-exact 1-vs-K historical search
 //!   - `storage` (CK11): DAG-deduplicated `.dnad` binary snapshot export
 //!
+//! By default uses tree-only Git traversal (`ls-tree --name-only` + `git log -m --first-parent --raw`),
+//! which never inflates or fetches file blobs (runs in milliseconds even on huge repos like php-src
+//! or blobless partial clones). Pass `--lines` to additionally run `--numstat` for line-level weights.
+//!
 //! Usage:
 //! ```text
-//! dnads-git stats    [repo] [--max N]
-//! dnads-git drift    [repo] [--max N] [--top K]
-//! dnads-git compare  [repo] <revA> <revB> [--max N]
-//! dnads-git search   [repo] <rev> [--max N] [--top K]
-//! dnads-git snapshot [repo] --out <file.dnad> [--max N]
+//! dnads-git stats    [repo] [--max N] [--lines]
+//! dnads-git drift    [repo] [--max N] [--top K] [--lines]
+//! dnads-git compare  [repo] <revA> <revB> [--max N] [--lines]
+//! dnads-git search   [repo] <rev> [--max N] [--top K] [--lines]
+//! dnads-git snapshot [repo] --out <file.dnad> [--max N] [--lines]
 //! ```
 
 use std::collections::HashMap;
@@ -52,6 +56,7 @@ struct RepoHistory {
     footprints: Vec<AdaptiveV2>,
     extract_ms: f64,
     build_ms: f64,
+    used_lines: bool,
 }
 
 fn run_git(repo: &str, args: &[&str]) -> String {
@@ -66,10 +71,28 @@ fn run_git(repo: &str, args: &[&str]) -> String {
         });
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        eprintln!("error: git {:?} failed:\n{}", args, stderr.trim());
+        eprintln!("error: git {} failed: {}", args.first().copied().unwrap_or(""), stderr.trim());
         exit(1);
     }
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn check_git_repo(repo: &str) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--git-dir"])
+        .output()
+        .unwrap_or_else(|e| {
+            eprintln!("error: failed to execute `git`: {e}");
+            exit(1);
+        });
+    if !out.status.success() {
+        eprintln!(
+            "error: `{repo}` is not a valid git repository (missing or uninitialized .git directory)."
+        );
+        exit(1);
+    }
 }
 
 fn resolve_rev(repo: &str, rev: &str) -> String {
@@ -78,7 +101,8 @@ fn resolve_rev(repo: &str, rev: &str) -> String {
         .to_string()
 }
 
-fn load_repo_history(repo: &str, max_commits: usize) -> RepoHistory {
+fn load_repo_history(repo: &str, max_commits: usize, use_lines: bool) -> RepoHistory {
+    check_git_repo(repo);
     let t_ext = Instant::now();
 
     // 1. Grab latest `max_commits` along first-parent history, then reverse to chronological order.
@@ -126,7 +150,8 @@ fn load_repo_history(repo: &str, max_commits: usize) -> RepoHistory {
         hash_to_idx.insert(c.hash.clone(), i);
     }
 
-    // 2. Initial tree at commits[0] (file path + blob size in bytes)
+    // 2. Initial tree at commits[0].
+    // Default mode uses `ls-tree -r --name-only` (pure tree walk, zero blob fetches/inflations!).
     let mut path_to_id: HashMap<String, usize> = HashMap::new();
     let mut file_names: Vec<String> = Vec::new();
     let mut intern_path = |p: &str| -> usize {
@@ -140,25 +165,36 @@ fn load_repo_history(repo: &str, max_commits: usize) -> RepoHistory {
     };
 
     let mut base_files: Vec<(usize, f32)> = Vec::new();
-    let ls_tree = run_git(repo, &["ls-tree", "-r", "-l", &commits[0].hash]);
-    for line in ls_tree.lines() {
-        if let Some((meta, path)) = line.split_once('\t') {
-            let size_bytes: f64 = meta
-                .split_whitespace()
-                .nth(3)
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(64.0);
-            let id = intern_path(path);
-            // Represent file footprint as log-scaled / KB weight (always >= 1.0 when present)
-            let weight = ((size_bytes / 1024.0).max(0.25)) as f32;
-            base_files.push((id, weight));
+    if use_lines {
+        let ls_tree = run_git(repo, &["ls-tree", "-r", "-l", &commits[0].hash]);
+        for line in ls_tree.lines() {
+            if let Some((meta, path)) = line.split_once('\t') {
+                let size_bytes: f64 = meta
+                    .split_whitespace()
+                    .nth(3)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(64.0);
+                let id = intern_path(path);
+                let weight = ((size_bytes / 1024.0).max(0.25)) as f32;
+                base_files.push((id, weight));
+            }
+        }
+    } else {
+        let ls_tree = run_git(repo, &["ls-tree", "-r", "--name-only", &commits[0].hash]);
+        for path in ls_tree.lines() {
+            if !path.is_empty() {
+                let id = intern_path(path);
+                base_files.push((id, 1.0f32));
+            }
         }
     }
 
-    // 3. Stream raw status + numstat across commits[0]..commits[last] in TWO fast single-pass git calls.
+    // 3. Single-pass tree-only diff (`-m --first-parent --raw --no-renames`) — ZERO blob reads!
+    // Optional `--lines` adds `--numstat` for line-level weights on full local repos.
     #[derive(Default)]
     struct StepDiff {
         added: Vec<usize>,
+        modified: Vec<usize>,
         deleted: Vec<usize>,
         numstat: Vec<(usize, u64, u64)>,
     }
@@ -167,11 +203,11 @@ fn load_repo_history(repo: &str, max_commits: usize) -> RepoHistory {
     if commits.len() > 1 {
         let range = format!("{}..{}", commits[0].hash, commits.last().unwrap().hash);
 
-        // Pass A: exact file additions/deletions via --raw
         let raw_out = run_git(
             repo,
             &[
                 "log",
+                "-m",
                 "--first-parent",
                 "--reverse",
                 "--raw",
@@ -196,47 +232,51 @@ fn load_repo_history(repo: &str, max_commits: usize) -> RepoHistory {
                     diffs[ci].added.push(pid);
                 } else if status.starts_with('D') {
                     diffs[ci].deleted.push(pid);
+                } else {
+                    diffs[ci].modified.push(pid);
                 }
             }
         }
 
-        // Pass B: line additions/deletions via --numstat
-        let num_out = run_git(
-            repo,
-            &[
-                "log",
-                "--first-parent",
-                "--reverse",
-                "--numstat",
-                "--no-renames",
-                "--format=@@@%H",
-                &range,
-            ],
-        );
-        cur_idx = None;
-        for line in num_out.lines() {
-            if let Some(h) = line.strip_prefix("@@@") {
-                cur_idx = hash_to_idx.get(h.trim()).copied();
-                continue;
-            }
-            if let Some(ci) = cur_idx
-                && !line.trim().is_empty()
-            {
-                let mut sp = line.splitn(3, '\t');
-                let a_s = sp.next().unwrap_or("0");
-                let d_s = sp.next().unwrap_or("0");
-                if let Some(path) = sp.next() {
-                    let a = a_s.parse::<u64>().unwrap_or(1);
-                    let d = d_s.parse::<u64>().unwrap_or(0);
-                    let pid = intern_path(path);
-                    diffs[ci].numstat.push((pid, a, d));
+        if use_lines {
+            let num_out = run_git(
+                repo,
+                &[
+                    "log",
+                    "-m",
+                    "--first-parent",
+                    "--reverse",
+                    "--numstat",
+                    "--no-renames",
+                    "--format=@@@%H",
+                    &range,
+                ],
+            );
+            cur_idx = None;
+            for line in num_out.lines() {
+                if let Some(h) = line.strip_prefix("@@@") {
+                    cur_idx = hash_to_idx.get(h.trim()).copied();
+                    continue;
+                }
+                if let Some(ci) = cur_idx
+                    && !line.trim().is_empty()
+                {
+                    let mut sp = line.splitn(3, '\t');
+                    let a_s = sp.next().unwrap_or("0");
+                    let d_s = sp.next().unwrap_or("0");
+                    if let Some(path) = sp.next() {
+                        let a = a_s.parse::<u64>().unwrap_or(1);
+                        let d = d_s.parse::<u64>().unwrap_or(0);
+                        let pid = intern_path(path);
+                        diffs[ci].numstat.push((pid, a, d));
+                    }
                 }
             }
         }
     }
     let extract_ms = t_ext.elapsed().as_secs_f64() * 1e3;
 
-    // 4. Construct persistent DNADS structures: BitDeltaSet + AdaptiveV2!
+    // 4. Construct persistent DNADS structures: BitDeltaSet + AdaptiveV2.
     let t_bld = Instant::now();
     let dim = file_names.len().max(1);
     let mut base_words = vec![0u64; dim.div_ceil(64)];
@@ -263,26 +303,35 @@ fn load_repo_history(repo: &str, max_commits: usize) -> RepoHistory {
         for &pid in &d.added {
             fs_next.set(pid, true);
             if fp_next.get(pid) == 0.0 {
-                fp_next.set(pid, 0.5);
+                fp_next.set(pid, if use_lines { 0.5 } else { 1.0 });
             }
         }
+
         let mut total_a = 0u64;
         let mut total_d = 0u64;
-        for &(pid, a, del) in &d.numstat {
-            total_a += a;
-            total_d += del;
-            let cur = fp_next.get(pid);
-            // Approximate KB delta (~40 bytes/line) while keeping active files positive
-            let next_w = (cur + ((a as f32) - (del as f32)) * 0.04).max(0.25);
-            fp_next.set(pid, next_w);
-            fs_next.set(pid, true);
+        if use_lines {
+            for &(pid, a, del) in &d.numstat {
+                total_a += a;
+                total_d += del;
+                let cur = fp_next.get(pid);
+                let next_w = (cur + ((a as f32) - (del as f32)) * 0.04).max(0.25);
+                fp_next.set(pid, next_w);
+                fs_next.set(pid, true);
+            }
+        } else {
+            for &pid in &d.modified {
+                let cur = fp_next.get(pid);
+                fp_next.set(pid, cur + 1.0);
+                fs_next.set(pid, true);
+            }
         }
+
         for &pid in &d.deleted {
             fs_next.set(pid, false);
             fp_next.set(pid, 0.0);
         }
 
-        commits[ci].files_changed = d.numstat.len().max(d.added.len() + d.deleted.len());
+        commits[ci].files_changed = d.added.len() + d.modified.len() + d.deleted.len();
         commits[ci].lines_added = total_a;
         commits[ci].lines_deleted = total_d;
 
@@ -299,6 +348,7 @@ fn load_repo_history(repo: &str, max_commits: usize) -> RepoHistory {
         footprints,
         extract_ms,
         build_ms,
+        used_lines: use_lines,
     }
 }
 
@@ -315,8 +365,8 @@ fn find_commit_idx(hist: &RepoHistory, repo: &str, rev: &str) -> usize {
     exit(1);
 }
 
-fn cmd_stats(repo: &str, max_commits: usize) {
-    let h = load_repo_history(repo, max_commits);
+fn cmd_stats(repo: &str, max_commits: usize, use_lines: bool) {
+    let h = load_repo_history(repo, max_commits, use_lines);
     let n = h.commits.len();
     let dim = h.file_names.len();
     let first = &h.commits[0];
@@ -327,7 +377,6 @@ fn cmd_stats(repo: &str, max_commits: usize) {
     let cos_span = h.footprints[0].cosine(&h.footprints[n - 1]);
     let l2_span = h.footprints[0].distance_squared(&h.footprints[n - 1]).sqrt();
 
-    // Measure serialized DAG size in memory to show real compression ratio
     let f_refs: Vec<&BitDeltaSet> = h.file_sets.iter().collect();
     let v_refs: Vec<&AdaptiveV2> = h.footprints.iter().collect();
     let mut b_buf = Vec::new();
@@ -340,6 +389,7 @@ fn cmd_stats(repo: &str, max_commits: usize) {
     println!("DNADS Git Evolution Stats - {repo}");
     println!("  Commits indexed  : {} ({} {} -> {} {})", n, first.short_hash, first.date, last.short_hash, last.date);
     println!("  File universe    : {} unique paths (start: {} files, end: {} files)", dim, h.file_sets[0].count_ones(), h.file_sets[n - 1].count_ones());
+    println!("  Mode             : {}", if h.used_lines { "line-level (--lines)" } else { "tree-only (fast, zero blob reads)" });
     println!("  Timing           : git extract {:.1} ms, DNADS build {:.2} ms", h.extract_ms, h.build_ms);
     println!("  Span drift       : file Jaccard {:.4} ({} symdiff), footprint cosine {:.4}, L2 {:.2}", jac_span, ham_span, cos_span, l2_span);
     println!(
@@ -351,8 +401,8 @@ fn cmd_stats(repo: &str, max_commits: usize) {
     );
 }
 
-fn cmd_drift(repo: &str, max_commits: usize, top_k: usize) {
-    let h = load_repo_history(repo, max_commits);
+fn cmd_drift(repo: &str, max_commits: usize, top_k: usize, use_lines: bool) {
+    let h = load_repo_history(repo, max_commits, use_lines);
     let n = h.commits.len();
     let t0 = Instant::now();
 
@@ -365,13 +415,11 @@ fn cmd_drift(repo: &str, max_commits: usize, top_k: usize) {
         .collect();
     step_drifts.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
 
-    // Also scan for non-adjacent revert / identical-file-set pairs separated by >= 2 commits
     let mut reverts: Vec<(usize, usize, u64)> = Vec::new();
     let window = 64usize;
     for i in 0..n {
         let end = (i + window).min(n);
         for j in (i + 2)..end {
-            // Only flag if something actually changed in between
             if h.file_sets[i].hamming_distance(&h.file_sets[i + 1]) > 0
                 && h.file_sets[i].hamming_distance(&h.file_sets[j]) == 0
                 && h.file_sets[j - 1].hamming_distance(&h.file_sets[j]) > 0
@@ -384,15 +432,26 @@ fn cmd_drift(repo: &str, max_commits: usize, top_k: usize) {
     let query_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     println!("Top-{} Highest-Drift Commits in {repo} (analyzed {} commits in {:.2} ms):", top_k.min(step_drifts.len()), n, query_ms);
-    println!("{:<4} {:<9} {:<10} {:>8} {:>7} {:>9}  {}", "Rank", "Commit", "Date", "L2Drift", "FileDif", "+/-Lines", "Subject");
+    if h.used_lines {
+        println!("{:<4} {:<9} {:<10} {:>8} {:>7} {:>9}  {}", "Rank", "Commit", "Date", "L2Drift", "FileDif", "+/-Lines", "Subject");
+    } else {
+        println!("{:<4} {:<9} {:<10} {:>8} {:>7} {:>7}  {}", "Rank", "Commit", "Date", "L2Drift", "FileDif", "Touched", "Subject");
+    }
     println!("{}", "-".repeat(92));
     for (rank, &(idx, l2, ham)) in step_drifts.iter().take(top_k).enumerate() {
         let c = &h.commits[idx];
-        let subj: String = c.subject.chars().take(42).collect();
-        println!(
-            "{:<4} {:<9} {:<10} {:>8.2} {:>7} {:>4}/{:<4}  {}",
-            rank + 1, c.short_hash, c.date, l2, ham, c.lines_added, c.lines_deleted, subj
-        );
+        let subj: String = c.subject.chars().take(44).collect();
+        if h.used_lines {
+            println!(
+                "{:<4} {:<9} {:<10} {:>8.2} {:>7} {:>4}/{:<4}  {}",
+                rank + 1, c.short_hash, c.date, l2, ham, c.lines_added, c.lines_deleted, subj
+            );
+        } else {
+            println!(
+                "{:<4} {:<9} {:<10} {:>8.2} {:>7} {:>7}  {}",
+                rank + 1, c.short_hash, c.date, l2, ham, c.files_changed, subj
+            );
+        }
     }
 
     if !reverts.is_empty() {
@@ -409,8 +468,8 @@ fn cmd_drift(repo: &str, max_commits: usize, top_k: usize) {
     }
 }
 
-fn cmd_compare(repo: &str, rev_a: &str, rev_b: &str, max_commits: usize) {
-    let h = load_repo_history(repo, max_commits);
+fn cmd_compare(repo: &str, rev_a: &str, rev_b: &str, max_commits: usize, use_lines: bool) {
+    let h = load_repo_history(repo, max_commits, use_lines);
     let ia = find_commit_idx(&h, repo, rev_a);
     let ib = find_commit_idx(&h, repo, rev_b);
 
@@ -432,12 +491,11 @@ fn cmd_compare(repo: &str, rev_a: &str, rev_b: &str, max_commits: usize) {
     println!("  Footprint (AdaptiveV2) : Cosine  = {:.6} | L2 drift = {:.4}", cos, l2);
 }
 
-fn cmd_search(repo: &str, rev: &str, max_commits: usize, top_k: usize) {
-    let h = load_repo_history(repo, max_commits);
+fn cmd_search(repo: &str, rev: &str, max_commits: usize, top_k: usize, use_lines: bool) {
+    let h = load_repo_history(repo, max_commits, use_lines);
     let target = find_commit_idx(&h, repo, rev);
     let dim = h.file_names.len().max(1);
 
-    // Materialize target query vectors and run exact 1-vs-K DAG-memoized search!
     let q_words = h.file_sets[target].to_words();
     let q_vec: Vec<f32> = (0..dim).map(|i| h.footprints[target].get(i)).collect();
     let fs_refs: Vec<&BitDeltaSet> = h.file_sets.iter().collect();
@@ -465,8 +523,8 @@ fn cmd_search(repo: &str, rev: &str, max_commits: usize, top_k: usize) {
     }
 }
 
-fn cmd_snapshot(repo: &str, out_path: &str, max_commits: usize) {
-    let h = load_repo_history(repo, max_commits);
+fn cmd_snapshot(repo: &str, out_path: &str, max_commits: usize, use_lines: bool) {
+    let h = load_repo_history(repo, max_commits, use_lines);
     let n = h.commits.len();
     let dim = h.file_names.len().max(1);
     let fp_refs: Vec<&AdaptiveV2> = h.footprints.iter().collect();
@@ -499,11 +557,11 @@ fn print_usage() {
         "dnads-git - Git Evolution Analyzer powered by DNADS v1.0\n\
          \n\
          Usage:\n\
-         \x20 dnads-git stats    [repo] [--max N]\n\
-         \x20 dnads-git drift    [repo] [--max N] [--top K]\n\
-         \x20 dnads-git compare  [repo] <revA> <revB> [--max N]\n\
-         \x20 dnads-git search   [repo] <rev> [--max N] [--top K]\n\
-         \x20 dnads-git snapshot [repo] --out <file.dnad> [--max N]"
+         \x20 dnads-git stats    [repo] [--max N] [--lines]\n\
+         \x20 dnads-git drift    [repo] [--max N] [--top K] [--lines]\n\
+         \x20 dnads-git compare  [repo] <revA> <revB> [--max N] [--lines]\n\
+         \x20 dnads-git search   [repo] <rev> [--max N] [--top K] [--lines]\n\
+         \x20 dnads-git snapshot [repo] --out <file.dnad> [--max N] [--lines]"
     );
 }
 
@@ -519,6 +577,7 @@ fn main() {
     let mut max_commits: usize = 1000;
     let mut top_k: usize = 10;
     let mut out_path: Option<String> = None;
+    let mut use_lines = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -535,6 +594,9 @@ fn main() {
                 i += 1;
                 out_path = args.get(i).cloned();
             }
+            "--lines" => {
+                use_lines = true;
+            }
             other => positional.push(other.to_string()),
         }
         i += 1;
@@ -543,17 +605,17 @@ fn main() {
     match cmd {
         "stats" => {
             let repo = positional.first().map(|s| s.as_str()).unwrap_or(".");
-            cmd_stats(repo, max_commits);
+            cmd_stats(repo, max_commits, use_lines);
         }
         "drift" => {
             let repo = positional.first().map(|s| s.as_str()).unwrap_or(".");
-            cmd_drift(repo, max_commits, top_k);
+            cmd_drift(repo, max_commits, top_k, use_lines);
         }
         "compare" => {
             if positional.len() == 2 {
-                cmd_compare(".", &positional[0], &positional[1], max_commits);
+                cmd_compare(".", &positional[0], &positional[1], max_commits, use_lines);
             } else if positional.len() >= 3 {
-                cmd_compare(&positional[0], &positional[1], &positional[2], max_commits);
+                cmd_compare(&positional[0], &positional[1], &positional[2], max_commits, use_lines);
             } else {
                 print_usage();
                 exit(1);
@@ -561,9 +623,9 @@ fn main() {
         }
         "search" => {
             if positional.len() == 1 {
-                cmd_search(".", &positional[0], max_commits, top_k);
+                cmd_search(".", &positional[0], max_commits, top_k, use_lines);
             } else if positional.len() >= 2 {
-                cmd_search(&positional[0], &positional[1], max_commits, top_k);
+                cmd_search(&positional[0], &positional[1], max_commits, top_k, use_lines);
             } else {
                 print_usage();
                 exit(1);
@@ -572,7 +634,7 @@ fn main() {
         "snapshot" => {
             let repo = positional.first().map(|s| s.as_str()).unwrap_or(".");
             let out = out_path.unwrap_or_else(|| "repo.dnad".to_string());
-            cmd_snapshot(repo, &out, max_commits);
+            cmd_snapshot(repo, &out, max_commits, use_lines);
         }
         _ => {
             print_usage();
