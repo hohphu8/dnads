@@ -1,6 +1,6 @@
 [package]
 name = "dnads"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "DNADS: Difference-Native Algebraic Data Structures for persistent and evolving high-dimensional data"
 repository = "https://github.com/hohphu8/dnads"
@@ -8,6 +8,10 @@ license = "MIT OR Apache-2.0"
 readme = "README.md"
 keywords = ["data-structures", "persistent", "algebra", "delta", "zero-dependency"]
 categories = ["data-structures", "algorithms", "science"]
+
+[lib]
+name = "dnads"
+crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "dnads-git"

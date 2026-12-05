@@ -59,6 +59,7 @@ pub mod baselines_ck6;
 pub mod batch;
 pub mod bitset;
 pub mod bridge;
+pub mod ffi;
 pub mod fractal;
 pub mod lineage;
 pub mod pad;
