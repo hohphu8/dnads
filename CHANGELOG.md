@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes to `dnads` are recorded here.
+
+## [1.1.0] - 2026-12-05
+
+### Added
+- `dnads::ffi` (`src/ffi.rs`) and `cdylib` build target (`libdnads.so` / `.dylib` / `.dll`) with zero external dependencies.
+- Pure-stdlib Python wrapper in `python/dnads.py` (with automatic zero-copy NumPy fast path) and verification suite in `python/test_dnads.py`.
+- `dnads-git related`: IDF-weighted touched-file delta search with `--no-merges` support.
+- `dnads-git radar`: PR and working-tree regression radar reporting file volatility, bugfix density, and top historical bugfix/revert commits.
+- `dnads-git --cache`: persists `.git/dnads-cache.bin` (metadata + `BitDeltaSet` DAG + `AdaptiveV2` DAG) for instant reloads without invoking `git`.
+- Open-source repository files: `LICENSE-MIT`, `LICENSE-APACHE`, `CONTRIBUTING.md`, `CHANGELOG.md`, and GitHub Actions CI.
+
+### Changed
+- `dnads-git` now defaults to tree-only Git traversal (`ls-tree --name-only` + single `git log -m --first-parent --raw`), avoiding blob inflation and network fetches on large or partial-clone repos (`--lines` restores opt-in `--numstat` weights).
+
+## [1.0.0] - 2026-12-05
+
+### Added
+- Core research checkpoints CK0 through CK11 with zero external dependencies:
+  - `AdaptiveV2` (`src/adaptive_v2.rs`): 16-way compressed bitmap directory with 4-state adaptive regions (`Shared | Sparse | Split | DenseOverlay`) and direct zero-cancellation L2.
+  - `LineageBridge` (`src/lineage.rs`): multi-hop cross-base algebra via LCA sparse path composition, `Arc::ptr_eq` chunk skipping, bounded LRU dense fallback, and automatic cancellation guard.
+  - `BatchSearchEngine` (`src/batch.rs`): DAG-memoized 1-vs-K exact `score_all_dot`, `top_k_cosine` (single- and multi-threaded), `exact_centroid`, and `exact_gram_matrix`.
+  - `BitDeltaSet` & `BitBatchEngine` (`src/bitset.rs`): exact integer Boolean XOR-delta algebra plus `DenseBitset` and `RoaringCowBitmap` competitors.
+  - `storage` (`src/storage.rs`): pointer-deduplicated binary DAG snapshots (`DNAD` format with FNV-1a-64 checksum) and streaming `DeltaWalWriter` / `replay_delta_wal` / `replay_delta_wal_recover`.
+  - `dnads-git` (`src/bin/dnads_git.rs`): standalone Git evolution analyzer CLI.
+  - Frozen research baselines (`single_base`, `apt`, `fractal`, `pad`, `adaptive`, `bridge`, `baselines_ck6`), 23 correctness tests, real `redis/redis` extracted datasets, raw CSVs, and consolidated write-up (`PAPER.md`).

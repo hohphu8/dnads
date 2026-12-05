@@ -1,5 +1,7 @@
 # dnads
 
+[![CI](https://github.com/hohphu8/dnads/actions/workflows/ci.yml/badge.svg)](https://github.com/hohphu8/dnads/actions/workflows/ci.yml)
+
 Difference-Native Algebraic Data Structures in Rust (zero external dependencies).
 
 `dnads` stores persistent, branching high-dimensional vectors and bitsets as structural deltas, and runs exact linear-algebraic and set queries (`dot`, `distance_squared`, `cosine`, `hamming_distance`, `jaccard`, `top_k_cosine`, `top_k_jaccard`, `exact_centroid`, `exact_gram_matrix`) directly over those deltas without decompressing snapshots first.
@@ -184,3 +186,9 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release --bin ck11_bench
 - [RESULTS_CK8_CK9.md](RESULTS_CK8_CK9.md) - DenseOverlay, multi-hop LCA, and 1-vs-K batch search (CK8/CK9)
 - [RESULTS_CK10_CK11.md](RESULTS_CK10_CK11.md) - BitDeltaSet vs Roaring CoW and DAG disk storage (CK10/CK11)
 - [PAPER.md](PAPER.md) - consolidated technical write-up
+
+## Contributing and License
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
