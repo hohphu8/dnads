@@ -25,15 +25,16 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release --bin dnads-git
 # Exact 1-vs-K historical similarity search (footprint cosine + file-set Jaccard)
 ./target/release/dnads-git search /path/to/repo HEAD --max 2000 --top 5
 
+# Find past commits touching the same files / modules as a target commit
+./target/release/dnads-git related /path/to/repo HEAD --max 10000 --top 10
+
 # Export verified DAG snapshot to disk
 ./target/release/dnads-git snapshot /path/to/repo --out repo.dnad --max 2000
 ```
 
-Sample run on 2,000 commits of `redis/redis`:
-- DNADS build time: `2.72 ms` for all 2,000 versions (`BitDeltaSet` snapshot: `64.6 KiB`, `7.8x` smaller than raw).
-- `drift` across 2,000 commits: `2.26 ms` (surfaces major refactors and detects accidental temp-file commit/revert pairs automatically).
-- `compare HEAD~500 HEAD`: `8.93 us`.
-- `search HEAD` (1-vs-2000 exact): `1.41 ms` (cosine) / `0.097 ms` (file-set Jaccard).
+Sample runs on real repositories (default tree-only mode, zero blob reads; pass `--lines` for `--numstat` line weights):
+- `redis/redis` (2,000 commits, 2,049 files): `git extract 277 ms`, DNADS build `2.51 ms`, `BitDeltaSet` snapshot `64.6 KiB` (`7.8x` vs raw), `drift` `2.74 ms`, `compare HEAD~500 HEAD` `8.93 us`.
+- `php/php-src` (full 27-year history: 78,926 commits from 1999 to 2026, 36,367 files): DNADS build `125.6 ms` (~628K commits/s), `BitDeltaSet` `3.57 MiB` (`95.8x` vs raw), `AdaptiveV2` `90.7 MiB` (`120.7x` vs `10.7 GiB` raw); 1-vs-10,000 exact search in `9.46 ms` (cosine) / `1.40 ms` (file-set Jaccard).
 
 ## Library Quick Start
 
