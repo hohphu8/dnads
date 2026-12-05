@@ -64,6 +64,7 @@ pub mod fractal;
 pub mod lineage;
 pub mod pad;
 pub mod single_base;
+pub mod space;
 pub mod storage;
 
 pub use adaptive::{AdaptiveConfig, AdaptiveFractal};
@@ -74,6 +75,7 @@ pub use bitset::{
 };
 pub use bridge::{BridgeRegistry, BridgeStats};
 pub use lineage::{LineageBridge, LineageStats};
+pub use space::{DnadsSpace, SpaceKind, SpacePayload, VersionMeta};
 pub use storage::{
     DeltaWalWriter, SnapshotStats, load_adaptive_v2_snapshot, load_bitset_snapshot,
     replay_delta_wal, replay_delta_wal_recover, save_adaptive_v2_snapshot, save_bitset_snapshot,
