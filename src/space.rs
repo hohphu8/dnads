@@ -4,14 +4,14 @@
 //! with version labels, parent lineage (chains or branching trees), optional dimension names,
 //! notes, and DAG-deduplicated single-file persistence (`DSPC` format with FNV-1a-64 checksum).
 //!
-//! Powers the global `dnads` CLI and can also be read/written directly from Rust applications
-//! (simulations, feature stores, financial scenario engines, audience analytics) and inspected
-//! offline with `dnads stats / compare / drift / anomaly / search / centroid / gram / trajectory`.
+//! All internal fields (`dim`, `dim_names`, `versions`, `payload`, and lookup indices) are
+//! encapsulated to keep metadata and lookup tables strictly synchronized.
 
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Error, ErrorKind, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::adaptive_v2::{AdaptiveV2, AdaptiveV2Config};
 use crate::batch::BatchSearchEngine;
@@ -24,6 +24,12 @@ use crate::AlgebraVec;
 
 const SPACE_MAGIC: &[u8; 4] = b"DSPC";
 const SPACE_VERSION: u8 = 1;
+
+const MAX_SPACE_DIMS: usize = 16_777_216;
+const MAX_SPACE_VERSIONS: usize = 16_777_216;
+const MAX_META_STR_LEN: usize = 1_048_576;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Space storage kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,16 +56,19 @@ pub enum SpacePayload {
 /// Universal persistent DNADS space (vector or bitset, linear chain or branching tree).
 #[derive(Clone, Debug)]
 pub struct DnadsSpace {
-    pub dim: usize,
-    pub dim_names: Vec<String>,
-    pub versions: Vec<VersionMeta>,
-    pub payload: SpacePayload,
+    dim: usize,
+    dim_names: Vec<String>,
+    versions: Vec<VersionMeta>,
+    payload: SpacePayload,
     label_index: HashMap<String, usize>,
     dim_index: HashMap<String, usize>,
 }
 
 impl DnadsSpace {
-    fn build_indices(versions: &[VersionMeta], dim_names: &[String]) -> (HashMap<String, usize>, HashMap<String, usize>) {
+    fn build_indices(
+        versions: &[VersionMeta],
+        dim_names: &[String],
+    ) -> (HashMap<String, usize>, HashMap<String, usize>) {
         let mut label_index = HashMap::with_capacity(versions.len());
         for (i, v) in versions.iter().enumerate() {
             label_index.insert(v.label.clone(), i);
@@ -126,6 +135,7 @@ impl DnadsSpace {
         }
     }
 
+    #[inline]
     pub fn kind(&self) -> SpaceKind {
         match self.payload {
             SpacePayload::Vector(_) => SpaceKind::Vector,
@@ -133,12 +143,49 @@ impl DnadsSpace {
         }
     }
 
+    #[inline]
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    #[inline]
+    pub fn dim_names(&self) -> &[String] {
+        &self.dim_names
+    }
+
+    #[inline]
+    pub fn versions(&self) -> &[VersionMeta] {
+        &self.versions
+    }
+
+    #[inline]
+    pub fn payload(&self) -> &SpacePayload {
+        &self.payload
+    }
+
+    #[inline]
     pub fn len(&self) -> usize {
         self.versions.len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.versions.is_empty()
+    }
+
+    /// Returns a label guaranteed not to collide with existing labels in this space.
+    pub fn make_unique_label(&self, desired: &str) -> String {
+        if !self.label_index.contains_key(desired) {
+            return desired.to_string();
+        }
+        let mut suffix = 2usize;
+        loop {
+            let cand = format!("{desired}#{suffix}");
+            if !self.label_index.contains_key(&cand) {
+                return cand;
+            }
+            suffix += 1;
+        }
     }
 
     /// Resolves a version specifier: exact label, `latest`/`HEAD`/`-1`, negative offset `-k`, or 0-based index.
@@ -187,7 +234,58 @@ impl DnadsSpace {
             .unwrap_or_else(|| format!("d{idx}"))
     }
 
+    /// Applies initial sparse edits directly to root version 0 (only allowed when `len() == 1`).
+    pub fn apply_root_vector_edits(&mut self, edits: &[(usize, f32)]) -> io::Result<()> {
+        if self.versions.len() != 1 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "root edits are only permitted before forking child versions",
+            ));
+        }
+        for &(idx, _) in edits {
+            if idx >= self.dim {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("dimension index {idx} out of range (dim={})", self.dim),
+                ));
+            }
+        }
+        let SpacePayload::Vector(vec) = &mut self.payload else {
+            return Err(Error::new(ErrorKind::InvalidInput, "space is Bitset, not Vector"));
+        };
+        for &(idx, val) in edits {
+            vec[0].set(idx, val);
+        }
+        Ok(())
+    }
+
+    /// Applies initial bit edits directly to root version 0 (only allowed when `len() == 1`).
+    pub fn apply_root_bitset_edits(&mut self, sets: &[(usize, bool)]) -> io::Result<()> {
+        if self.versions.len() != 1 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "root edits are only permitted before forking child versions",
+            ));
+        }
+        for &(idx, _) in sets {
+            if idx >= self.dim {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("bit index {idx} out of range (dim={})", self.dim),
+                ));
+            }
+        }
+        let SpacePayload::Bitset(vec) = &mut self.payload else {
+            return Err(Error::new(ErrorKind::InvalidInput, "space is Vector, not Bitset"));
+        };
+        for &(idx, b) in sets {
+            vec[0].set(idx, b);
+        }
+        Ok(())
+    }
+
     /// Forks a new vector version from `parent` applying sparse `(dim_idx, value)` edits.
+    /// Rejects duplicate labels (`AlreadyExists`) and out-of-bounds indices (`InvalidInput`).
     pub fn fork_vector(
         &mut self,
         parent: usize,
@@ -195,6 +293,21 @@ impl DnadsSpace {
         note: impl Into<String>,
         edits: &[(usize, f32)],
     ) -> io::Result<usize> {
+        let label_str = label.into();
+        if self.label_index.contains_key(&label_str) {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                format!("duplicate version label `{label_str}`"),
+            ));
+        }
+        for &(idx, _) in edits {
+            if idx >= self.dim {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("dimension index {idx} out of range (dim={})", self.dim),
+                ));
+            }
+        }
         let SpacePayload::Vector(vec) = &mut self.payload else {
             return Err(Error::new(ErrorKind::InvalidInput, "space is Bitset, not Vector"));
         };
@@ -203,12 +316,9 @@ impl DnadsSpace {
         }
         let mut next = vec[parent].fork();
         for &(idx, val) in edits {
-            if idx < self.dim {
-                next.set(idx, val);
-            }
+            next.set(idx, val);
         }
         let id = vec.len();
-        let label_str = label.into();
         self.label_index.insert(label_str.clone(), id);
         self.versions.push(VersionMeta {
             label: label_str,
@@ -220,6 +330,7 @@ impl DnadsSpace {
     }
 
     /// Forks a new bitset version from `parent` applying explicit `(bit_idx, val)` sets and `flips`.
+    /// Rejects duplicate labels (`AlreadyExists`) and out-of-bounds indices (`InvalidInput`).
     pub fn fork_bitset(
         &mut self,
         parent: usize,
@@ -228,6 +339,29 @@ impl DnadsSpace {
         sets: &[(usize, bool)],
         flips: &[usize],
     ) -> io::Result<usize> {
+        let label_str = label.into();
+        if self.label_index.contains_key(&label_str) {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                format!("duplicate version label `{label_str}`"),
+            ));
+        }
+        for &(idx, _) in sets {
+            if idx >= self.dim {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("bit index {idx} out of range (dim={})", self.dim),
+                ));
+            }
+        }
+        for &idx in flips {
+            if idx >= self.dim {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("bit index {idx} out of range (dim={})", self.dim),
+                ));
+            }
+        }
         let SpacePayload::Bitset(vec) = &mut self.payload else {
             return Err(Error::new(ErrorKind::InvalidInput, "space is Vector, not Bitset"));
         };
@@ -236,17 +370,12 @@ impl DnadsSpace {
         }
         let mut next = vec[parent].fork();
         for &(idx, val) in sets {
-            if idx < self.dim {
-                next.set(idx, val);
-            }
+            next.set(idx, val);
         }
         for &idx in flips {
-            if idx < self.dim {
-                next.flip(idx);
-            }
+            next.flip(idx);
         }
         let id = vec.len();
-        let label_str = label.into();
         self.label_index.insert(label_str.clone(), id);
         self.versions.push(VersionMeta {
             label: label_str,
@@ -342,12 +471,22 @@ impl DnadsSpace {
         diffs
     }
 
-    /// Exact 1-vs-K Top-K search using an external `f32` vector query (Vector space)
-    /// or packed `u64` words query (Bitset space).
-    pub fn top_k_vector_query(&self, query: &[f32], k: usize, threads: usize) -> io::Result<Vec<(usize, f64)>> {
+    /// Exact 1-vs-K Top-K search using an external `f32` vector query (Vector space).
+    pub fn top_k_vector_query(
+        &self,
+        query: &[f32],
+        k: usize,
+        threads: usize,
+    ) -> io::Result<Vec<(usize, f64)>> {
         let SpacePayload::Vector(v) = &self.payload else {
             return Err(Error::new(ErrorKind::InvalidInput, "space is not Vector"));
         };
+        if query.len() != self.dim {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("query len {} != space dim {}", query.len(), self.dim),
+            ));
+        }
         let refs: Vec<&AdaptiveV2> = v.iter().collect();
         let hits = if threads <= 1 {
             BatchSearchEngine::top_k_cosine(query, &refs, k)
@@ -357,7 +496,13 @@ impl DnadsSpace {
         Ok(hits.into_iter().map(|h| (h.index, h.score)).collect())
     }
 
-    pub fn top_k_bitset_query(&self, q_words: &[u64], k: usize, threads: usize) -> io::Result<Vec<(usize, f64)>> {
+    /// Exact 1-vs-K Top-K search using an external packed `u64` bitset query (Bitset space).
+    pub fn top_k_bitset_query(
+        &self,
+        q_words: &[u64],
+        k: usize,
+        threads: usize,
+    ) -> io::Result<Vec<(usize, f64)>> {
         let SpacePayload::Bitset(v) = &self.payload else {
             return Err(Error::new(ErrorKind::InvalidInput, "space is not Bitset"));
         };
@@ -398,12 +543,49 @@ impl DnadsSpace {
     }
 
     // =============================================================================================
-    // Persistence: Single-File Self-Contained `.dnad` Space (`DSPC` v1)
+    // Persistence: Atomic Single-File `.dnad` Space (`DSPC` v1)
     // =============================================================================================
 
+    /// Atomically writes the space to `path` via a sibling temp file, `sync_data()`, and `rename()`.
+    /// On crash or I/O error, any previously existing file at `path` remains intact.
     pub fn save_to_path<P: AsRef<Path>>(&self, path: P) -> io::Result<u64> {
-        let f = File::create(path)?;
-        self.save(BufWriter::new(f))
+        let target = path.as_ref();
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_name = format!(
+            ".{}.tmp.{pid}.{seq}",
+            target
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("dnads")
+        );
+        let tmp_path: PathBuf = match target.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.join(tmp_name),
+            _ => PathBuf::from(tmp_name),
+        };
+
+        let write_res = (|| -> io::Result<u64> {
+            let file = File::create(&tmp_path)?;
+            let mut bw = BufWriter::new(file);
+            let bytes = self.save(&mut bw)?;
+            let file = bw.into_inner().map_err(|e| e.into_error())?;
+            file.sync_data()?;
+            Ok(bytes)
+        })();
+
+        match write_res {
+            Ok(bytes) => {
+                if let Err(e) = fs::rename(&tmp_path, target) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+                Ok(bytes)
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                Err(e)
+            }
+        }
     }
 
     pub fn load_from_path<P: AsRef<Path>>(path: P) -> io::Result<Self> {
@@ -462,7 +644,10 @@ impl DnadsSpace {
         let mut hdr = [0u8; 8];
         r.read_exact(&mut hdr)?;
         if &hdr[0..4] != SPACE_MAGIC {
-            return Err(Error::new(ErrorKind::InvalidData, "not a DNADS Space file (bad DSPC magic)"));
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "not a DNADS Space file (bad DSPC magic)",
+            ));
         }
         if hdr[4] != SPACE_VERSION {
             return Err(Error::new(ErrorKind::InvalidData, "unsupported DSPC version"));
@@ -476,6 +661,12 @@ impl DnadsSpace {
         let mut b8 = [0u8; 8];
         r.read_exact(&mut b8)?;
         let dim = u64::from_le_bytes(b8) as usize;
+        if dim == 0 || dim > MAX_SPACE_DIMS {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("invalid space dim {dim} (must be 1..={MAX_SPACE_DIMS})"),
+            ));
+        }
 
         let read_u32 = |r: &mut R| -> io::Result<u32> {
             let mut b = [0u8; 4];
@@ -484,23 +675,46 @@ impl DnadsSpace {
         };
         let read_str = |r: &mut R| -> io::Result<String> {
             let n = read_u32(r)? as usize;
+            if n > MAX_META_STR_LEN {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    format!("metadata string length {n} exceeds limit {MAX_META_STR_LEN}"),
+                ));
+            }
             let mut buf = vec![0u8; n];
             r.read_exact(&mut buf)?;
             String::from_utf8(buf).map_err(|e| Error::new(ErrorKind::InvalidData, e))
         };
 
         let nd = read_u32(&mut r)? as usize;
-        let mut dim_names = Vec::with_capacity(nd);
+        if nd > MAX_SPACE_DIMS {
+            return Err(Error::new(ErrorKind::InvalidData, "dim_names count exceeds limit"));
+        }
+        let mut dim_names = Vec::with_capacity(nd.min(4096));
         for _ in 0..nd {
             dim_names.push(read_str(&mut r)?);
         }
 
         let nv = read_u32(&mut r)? as usize;
-        let mut versions = Vec::with_capacity(nv);
+        if nv == 0 || nv > MAX_SPACE_VERSIONS {
+            return Err(Error::new(ErrorKind::InvalidData, "version count out of bounds"));
+        }
+        let mut versions = Vec::with_capacity(nv.min(4096));
         for _ in 0..nv {
             let label = read_str(&mut r)?;
             let p_raw = read_u32(&mut r)?;
-            let parent = (p_raw != u32::MAX).then_some(p_raw as usize);
+            let parent = if p_raw == u32::MAX {
+                None
+            } else {
+                let p = p_raw as usize;
+                if p >= nv {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        format!("version parent index {p} out of bounds (nv={nv})"),
+                    ));
+                }
+                Some(p)
+            };
             let note = read_str(&mut r)?;
             versions.push(VersionMeta { label, parent, note });
         }
@@ -514,7 +728,10 @@ impl DnadsSpace {
             SpacePayload::Bitset(v) => v.len(),
         };
         if p_len != versions.len() {
-            return Err(Error::new(ErrorKind::InvalidData, "version count mismatch in DSPC file"));
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "version count mismatch in DSPC file",
+            ));
         }
 
         let (label_index, dim_index) = Self::build_indices(&versions, &dim_names);

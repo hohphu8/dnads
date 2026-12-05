@@ -450,7 +450,7 @@ fn cmd_import_csv(args: &[String]) {
             match kind {
                 SpaceKind::Vector => {
                     let mut edits = Vec::new();
-                    if let SpacePayload::Vector(ref vec) = sp.payload {
+                    if let SpacePayload::Vector(ref vec) = *sp.payload() {
                         for (d_idx, &c) in data_cols.iter().enumerate() {
                             let val = fields.get(c).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
                             if vec[parent].get(d_idx) != val {
@@ -458,11 +458,13 @@ fn cmd_import_csv(args: &[String]) {
                             }
                         }
                     }
-                    sp.fork_vector(parent, label, note, &edits).unwrap();
+                    let u_label = sp.make_unique_label(&label);
+                    sp.fork_vector(parent, u_label, note, &edits)
+                        .unwrap_or_else(|e| die(&format!("CSV row {}: {e}", row_num + 1)));
                 }
                 SpaceKind::Bitset => {
                     let mut sets = Vec::new();
-                    if let SpacePayload::Bitset(ref vec) = sp.payload {
+                    if let SpacePayload::Bitset(ref vec) = *sp.payload() {
                         for (d_idx, &c) in data_cols.iter().enumerate() {
                             let val = fields.get(c).is_some_and(|s| parse_bool_str(s));
                             if vec[parent].get(d_idx) != val {
@@ -470,7 +472,9 @@ fn cmd_import_csv(args: &[String]) {
                             }
                         }
                     }
-                    sp.fork_bitset(parent, label, note, &sets, &[]).unwrap();
+                    let u_label = sp.make_unique_label(&label);
+                    sp.fork_bitset(parent, u_label, note, &sets, &[])
+                        .unwrap_or_else(|e| die(&format!("CSV row {}: {e}", row_num + 1)));
                 }
             }
         }
@@ -607,11 +611,8 @@ fn cmd_import_jsonl(args: &[String]) {
                                 _ => None,
                             })
                             .collect();
-                        if let SpacePayload::Vector(vec) = &mut sp.payload {
-                            for (idx, val) in resolved {
-                                vec[0].set(idx, val);
-                            }
-                        }
+                        sp.apply_root_vector_edits(&resolved)
+                            .unwrap_or_else(|e| die(&format!("JSONL line {}: {e}", line_no + 1)));
                     }
                     SpaceKind::Bitset => {
                         let resolved: Vec<(usize, bool)> = ep
@@ -626,11 +627,8 @@ fn cmd_import_jsonl(args: &[String]) {
                                 Some((idx, b))
                             })
                             .collect();
-                        if let SpacePayload::Bitset(vec) = &mut sp.payload {
-                            for (idx, b) in resolved {
-                                vec[0].set(idx, b);
-                            }
-                        }
+                        sp.apply_root_bitset_edits(&resolved)
+                            .unwrap_or_else(|e| die(&format!("JSONL line {}: {e}", line_no + 1)));
                     }
                 }
             }
@@ -665,7 +663,9 @@ fn cmd_import_jsonl(args: &[String]) {
                         }
                         _ => {}
                     }
-                    sp.fork_vector(parent, label, note, &edits).unwrap();
+                    let u_label = sp.make_unique_label(&label);
+                    sp.fork_vector(parent, u_label, note, &edits)
+                        .unwrap_or_else(|e| die(&format!("JSONL line {}: {e}", line_no + 1)));
                 }
                 SpaceKind::Bitset => {
                     let mut sets = Vec::new();
@@ -693,7 +693,9 @@ fn cmd_import_jsonl(args: &[String]) {
                             }
                         }
                     }
-                    sp.fork_bitset(parent, label, note, &sets, &flips).unwrap();
+                    let u_label = sp.make_unique_label(&label);
+                    sp.fork_bitset(parent, u_label, note, &sets, &flips)
+                        .unwrap_or_else(|e| die(&format!("JSONL line {}: {e}", line_no + 1)));
                 }
             }
         }
@@ -707,7 +709,7 @@ fn cmd_import_jsonl(args: &[String]) {
         "Imported JSONL `{in_path}` -> `{out_path}` ({:?}, {} versions x {} dims) in {:.1} ms | {:.2} KiB",
         kind,
         sp.len(),
-        sp.dim,
+        sp.dim(),
         dt_ms,
         bytes as f64 / 1024.0
     );
@@ -857,7 +859,7 @@ fn cmd_import_git(args: &[String]) {
         match kind {
             SpaceKind::Vector => {
                 let mut edits = Vec::new();
-                if let SpacePayload::Vector(ref vec) = sp.payload {
+                if let SpacePayload::Vector(ref vec) = *sp.payload() {
                     for &pid in &st.added {
                         if vec[ci - 1].get(pid) == 0.0 {
                             edits.push((pid, 1.0));
@@ -870,13 +872,15 @@ fn cmd_import_git(args: &[String]) {
                         edits.push((pid, 0.0));
                     }
                 }
-                sp.fork_vector(ci - 1, lbl, note, &edits).unwrap();
+                let u_lbl = sp.make_unique_label(&lbl);
+                sp.fork_vector(ci - 1, u_lbl, note, &edits).unwrap();
             }
             SpaceKind::Bitset => {
                 let mut sets = Vec::new();
                 for &pid in &st.added { sets.push((pid, true)); }
                 for &pid in &st.deleted { sets.push((pid, false)); }
-                sp.fork_bitset(ci - 1, lbl, note, &sets, &[]).unwrap();
+                let u_lbl = sp.make_unique_label(&lbl);
+                sp.fork_bitset(ci - 1, u_lbl, note, &sets, &[]).unwrap();
             }
         }
     }
@@ -912,7 +916,7 @@ fn cmd_stats(path: &str) {
     // Compute topology stats (tree depth, branching factor, leaves)
     let mut child_counts = vec![0usize; n];
     let mut depths = vec![0usize; n];
-    for (i, vm) in sp.versions.iter().enumerate() {
+    for (i, vm) in sp.versions().iter().enumerate() {
         if let Some(p) = vm.parent {
             child_counts[p] += 1;
             depths[i] = depths[p] + 1;
@@ -928,16 +932,16 @@ fn cmd_stats(path: &str) {
     };
 
     let raw_bytes = match sp.kind() {
-        SpaceKind::Vector => (n as u64) * (sp.dim as u64) * 4,
-        SpaceKind::Bitset => (n as u64) * (sp.dim.div_ceil(8) as u64),
+        SpaceKind::Vector => (n as u64) * (sp.dim() as u64) * 4,
+        SpaceKind::Bitset => (n as u64) * (sp.dim().div_ceil(8) as u64),
     };
     let ratio = raw_bytes as f64 / file_bytes.max(1) as f64;
     let span_dist = if n > 1 { sp.pair_distance(0, n - 1) } else { 0.0 };
     let span_sim = if n > 1 { sp.pair_similarity(0, n - 1) } else { 1.0 };
 
     println!("DNADS Space Stats - {path}");
-    println!("  Kind       : {:?} ({} dims, named={})", sp.kind(), sp.dim, sp.dim_names.len());
-    println!("  Versions   : {} ({} -> {})", n, sp.versions[0].label, sp.versions[n - 1].label);
+    println!("  Kind       : {:?} ({} dims, named={})", sp.kind(), sp.dim(), sp.dim_names().len());
+    println!("  Versions   : {} ({} -> {})", n, sp.versions()[0].label, sp.versions()[n - 1].label);
     println!("  Topology   : {topo} (max depth={max_depth}, branch points={branches}, leaves={leaves})");
     println!("  Disk size  : {:.2} KiB ({:.1}x vs {:.2} MiB raw) | load {:.2} ms", file_bytes as f64 / 1024.0, ratio, raw_bytes as f64 / (1024.0 * 1024.0), load_ms);
     match sp.kind() {
@@ -951,7 +955,7 @@ fn print_tree_rec(sp: &DnadsSpace, children: &[Vec<usize>], node: usize, prefix:
         return;
     }
     *printed += 1;
-    let vm = &sp.versions[node];
+    let vm = &sp.versions()[node];
     let branch = if node == 0 { "" } else if is_last { "`-- " } else { "|-- " };
     let note_s = if vm.note.is_empty() { String::new() } else { format!("  {}", vm.note.chars().take(48).collect::<String>()) };
     println!("{prefix}{branch}[{node}] {}{note_s}", vm.label);
@@ -990,7 +994,7 @@ fn cmd_list(args: &[String]) {
 
     if tree {
         let mut children = vec![Vec::new(); sp.len()];
-        for (idx, vm) in sp.versions.iter().enumerate() {
+        for (idx, vm) in sp.versions().iter().enumerate() {
             if let Some(p) = vm.parent {
                 children[p].push(idx);
             }
@@ -1016,8 +1020,8 @@ fn cmd_list(args: &[String]) {
     println!("{:<6} {:<16} {:<12} Note", "ID", "Label", "Parent");
     println!("{}", "-".repeat(76));
     for idx in start..end {
-        let vm = &sp.versions[idx];
-        let par = vm.parent.map_or("-".to_string(), |p| sp.versions[p].label.clone());
+        let vm = &sp.versions()[idx];
+        let par = vm.parent.map_or("-".to_string(), |p| sp.versions()[p].label.clone());
         println!("{:<6} {:<16} {:<12} {}", idx, vm.label.chars().take(16).collect::<String>(), par.chars().take(12).collect::<String>(), vm.note.chars().take(40).collect::<String>());
     }
     if end < sp.len() {
@@ -1049,9 +1053,9 @@ fn cmd_inspect(args: &[String]) {
         i += 1;
     }
 
-    let vm = &sp.versions[v];
-    println!("Version [{v}] `{}` (parent={:?}) {}", vm.label, vm.parent.map(|p| &sp.versions[p].label), vm.note);
-    match &sp.payload {
+    let vm = &sp.versions()[v];
+    println!("Version [{v}] `{}` (parent={:?}) {}", vm.label, vm.parent.map(|p| &sp.versions()[p].label), vm.note);
+    match sp.payload() {
         SpacePayload::Vector(vec) => {
             println!("  norm = {:.6}, norm_sq = {:.6}", vec[v].norm_sq().sqrt(), vec[v].norm_sq());
             if let Some(cols) = cols_opt {
@@ -1060,7 +1064,7 @@ fn cmd_inspect(args: &[String]) {
                     println!("  {:<24} = {:.6}", sp.dim_name(idx), vec[v].get(idx));
                 }
             } else {
-                let mut entries: Vec<(usize, f32)> = (0..sp.dim)
+                let mut entries: Vec<(usize, f32)> = (0..sp.dim())
                     .map(|idx| (idx, vec[v].get(idx)))
                     .filter(|&(_, x)| !nonzero_only || x != 0.0)
                     .collect();
@@ -1071,7 +1075,7 @@ fn cmd_inspect(args: &[String]) {
             }
         }
         SpacePayload::Bitset(vec) => {
-            println!("  ones = {} / {} ({:.2}%)", vec[v].count_ones(), sp.dim, 100.0 * vec[v].count_ones() as f64 / sp.dim as f64);
+            println!("  ones = {} / {} ({:.2}%)", vec[v].count_ones(), sp.dim(), 100.0 * vec[v].count_ones() as f64 / sp.dim() as f64);
             if let Some(cols) = cols_opt {
                 for c in cols {
                     let idx = sp.resolve_dim(&c).unwrap_or_else(|| die(&format!("unknown dim `{c}`")));
@@ -1085,7 +1089,7 @@ fn cmd_inspect(args: &[String]) {
                     while x != 0 && shown < top_n {
                         let b = x.trailing_zeros() as usize;
                         let idx = (wi << 6) + b;
-                        if idx < sp.dim {
+                        if idx < sp.dim() {
                             println!("  [{}] {}", idx, sp.dim_name(idx));
                             shown += 1;
                         }
@@ -1139,7 +1143,8 @@ fn cmd_fork(args: &[String]) {
                     (idx, val)
                 })
                 .collect();
-            sp.fork_vector(parent, label.clone(), note, &edits).unwrap()
+            sp.fork_vector(parent, label.clone(), note, &edits)
+                .unwrap_or_else(|e| die(&format!("fork failed: {e}")))
         }
         SpaceKind::Bitset => {
             let sets: Vec<(usize, bool)> = set_pairs
@@ -1153,14 +1158,15 @@ fn cmd_fork(args: &[String]) {
                 .iter()
                 .map(|k| sp.resolve_dim(k).unwrap_or_else(|| die(&format!("unknown dim `{k}`"))))
                 .collect();
-            sp.fork_bitset(parent, label.clone(), note, &sets, &fl).unwrap()
+            sp.fork_bitset(parent, label.clone(), note, &sets, &fl)
+                .unwrap_or_else(|e| die(&format!("fork failed: {e}")))
         }
     };
     let bytes = sp.save_to_path(path).unwrap_or_else(|e| die(&format!("save failed: {e}")));
     println!(
         "Forked [{new_id}] `{label}` from [{}] `{}` | {} edits | disk {:.2} KiB",
         parent,
-        sp.versions[parent].label,
+        sp.versions()[parent].label,
         set_pairs.len() + flips.len(),
         bytes as f64 / 1024.0
     );
@@ -1186,20 +1192,20 @@ fn cmd_export(args: &[String]) {
     }
     let mut w = BufWriter::new(File::create(&out_path).unwrap_or_else(|e| die(&format!("create `{out_path}`: {e}"))));
     writeln!(w, "dim_index,dim_name,value").unwrap();
-    match &sp.payload {
+    match sp.payload() {
         SpacePayload::Vector(vec) => {
-            for idx in 0..sp.dim {
+            for idx in 0..sp.dim() {
                 writeln!(w, "{},{},{}", idx, sp.dim_name(idx), vec[v].get(idx)).unwrap();
             }
         }
         SpacePayload::Bitset(vec) => {
-            for idx in 0..sp.dim {
+            for idx in 0..sp.dim() {
                 writeln!(w, "{},{},{}", idx, sp.dim_name(idx), u8::from(vec[v].get(idx))).unwrap();
             }
         }
     }
     w.flush().unwrap();
-    println!("Exported version [{v}] `{}` ({} dims) -> `{out_path}`", sp.versions[v].label, sp.dim);
+    println!("Exported version [{v}] `{}` ({} dims) -> `{out_path}`", sp.versions()[v].label, sp.dim());
 }
 
 // =================================================================================================
@@ -1224,13 +1230,13 @@ fn cmd_compare(args: &[String]) {
     }
 
     let t0 = Instant::now();
-    match &sp.payload {
+    match sp.payload() {
         SpacePayload::Vector(v) => {
             let dot = v[a].dot(&v[b]);
             let l2_sq = v[a].distance_squared(&v[b]);
             let cos = v[a].cosine(&v[b]);
             let q_us = t0.elapsed().as_secs_f64() * 1e6;
-            println!("Compare [{a}] `{}` vs [{b}] `{}` (query: {:.2} us):", sp.versions[a].label, sp.versions[b].label, q_us);
+            println!("Compare [{a}] `{}` vs [{b}] `{}` (query: {:.2} us):", sp.versions()[a].label, sp.versions()[b].label, q_us);
             println!("  dot      = {:.6}", dot);
             println!("  cosine   = {:.6}", cos);
             println!("  L2       = {:.6} (L2^2 = {:.6})", l2_sq.sqrt(), l2_sq);
@@ -1247,7 +1253,7 @@ fn cmd_compare(args: &[String]) {
                 2.0 * (inter as f64) / ((v[a].count_ones() + v[b].count_ones()) as f64)
             };
             let q_us = t0.elapsed().as_secs_f64() * 1e6;
-            println!("Compare [{a}] `{}` vs [{b}] `{}` (query: {:.2} us):", sp.versions[a].label, sp.versions[b].label, q_us);
+            println!("Compare [{a}] `{}` vs [{b}] `{}` (query: {:.2} us):", sp.versions()[a].label, sp.versions()[b].label, q_us);
             println!("  Jaccard  = {:.6} | Dice = {:.6}", jac, dice);
             println!("  Hamming  = {} | intersection = {} | union = {}", ham, inter, union);
             println!("  |A|      = {} | |B| = {}", v[a].count_ones(), v[b].count_ones());
@@ -1255,7 +1261,7 @@ fn cmd_compare(args: &[String]) {
     }
 
     if let Some((lca, da, db)) = sp.find_lca(a, b) {
-        println!("  Lineage  : LCA = [{lca}] `{}` (hops: A={da}, B={db}, total={})", sp.versions[lca].label, da + db);
+        println!("  Lineage  : LCA = [{lca}] `{}` (hops: A={da}, B={db}, total={})", sp.versions()[lca].label, da + db);
     }
 
     if top_diffs > 0 {
@@ -1281,7 +1287,7 @@ fn cmd_lineage(args: &[String]) {
         let b = resolve_v(&sp, &args[2]);
         match sp.find_lca(a, b) {
             Some((lca, da, db)) => {
-                println!("LCA([{a}] `{}`, [{b}] `{}`) = [{lca}] `{}`", sp.versions[a].label, sp.versions[b].label, sp.versions[lca].label);
+                println!("LCA([{a}] `{}`, [{b}] `{}`) = [{lca}] `{}`", sp.versions()[a].label, sp.versions()[b].label, sp.versions()[lca].label);
                 println!("  Hops from LCA: A={da}, B={db}, total={}", da + db);
                 println!("  Algebraic    : sim={:.6}, dist={:.4}", sp.pair_similarity(a, b), sp.pair_distance(a, b));
             }
@@ -1289,9 +1295,9 @@ fn cmd_lineage(args: &[String]) {
         }
     } else {
         let path = sp.path_from_root(a);
-        println!("Ancestor lineage for [{a}] `{}` ({} hops from root):", sp.versions[a].label, path.len().saturating_sub(1));
+        println!("Ancestor lineage for [{a}] `{}` ({} hops from root):", sp.versions()[a].label, path.len().saturating_sub(1));
         for (depth, &id) in path.iter().enumerate() {
-            println!("  depth {:<3} [{id}] `{}`  {}", depth, sp.versions[id].label, sp.versions[id].note);
+            println!("  depth {:<3} [{id}] `{}`  {}", depth, sp.versions()[id].label, sp.versions()[id].note);
         }
     }
 }
@@ -1304,7 +1310,7 @@ fn cmd_trajectory(args: &[String]) {
     let v = resolve_v(&sp, &args[1]);
     let path = sp.path_from_root(v);
     let root = path[0];
-    println!("Trajectory from [{root}] `{}` -> [{v}] `{}` ({} versions):", sp.versions[root].label, sp.versions[v].label, path.len());
+    println!("Trajectory from [{root}] `{}` -> [{v}] `{}` ({} versions):", sp.versions()[root].label, sp.versions()[v].label, path.len());
     println!("{:<5} {:<16} {:>11} {:>11} {:>10}  Note", "Step", "Label", "StepDist", "CumDist", "SimToRoot");
     println!("{}", "-".repeat(82));
     for (step, &id) in path.iter().enumerate() {
@@ -1314,11 +1320,11 @@ fn cmd_trajectory(args: &[String]) {
         println!(
             "{:<5} {:<16} {:>11.4} {:>11.4} {:>10.6}  {}",
             step,
-            sp.versions[id].label.chars().take(16).collect::<String>(),
+            sp.versions()[id].label.chars().take(16).collect::<String>(),
             step_d,
             cum_d,
             sim_r,
-            sp.versions[id].note.chars().take(28).collect::<String>()
+            sp.versions()[id].note.chars().take(28).collect::<String>()
         );
     }
 }
@@ -1344,7 +1350,7 @@ fn cmd_drift(args: &[String]) {
 
     let t0 = Instant::now();
     let mut steps: Vec<(usize, usize, f64, f64)> = Vec::new();
-    for (id, vm) in sp.versions.iter().enumerate() {
+    for (id, vm) in sp.versions().iter().enumerate() {
         if let Some(p) = vm.parent {
             steps.push((id, p, sp.pair_distance(p, id), sp.pair_similarity(p, id)));
         }
@@ -1359,11 +1365,11 @@ fn cmd_drift(args: &[String]) {
         println!(
             "{:<4} {:<14} {:<14} {:>11.4} {:>10.6}  {}",
             rank + 1,
-            sp.versions[p].label.chars().take(14).collect::<String>(),
-            sp.versions[id].label.chars().take(14).collect::<String>(),
+            sp.versions()[p].label.chars().take(14).collect::<String>(),
+            sp.versions()[id].label.chars().take(14).collect::<String>(),
             dist,
             sim,
-            sp.versions[id].note.chars().take(32).collect::<String>()
+            sp.versions()[id].note.chars().take(32).collect::<String>()
         );
     }
 }
@@ -1390,10 +1396,10 @@ fn cmd_search(args: &[String]) {
     }
 
     let t0 = Instant::now();
-    let (exclude_id, hits, metric_name) = match &sp.payload {
+    let (exclude_id, hits, metric_name) = match sp.payload() {
         SpacePayload::Vector(vec) => {
             let (q, ex) = if let Some(qs) = query_spec {
-                let mut qv = vec![0.0f32; sp.dim];
+                let mut qv = vec![0.0f32; sp.dim()];
                 for tok in qs.split(',') {
                     if let Some((k, v)) = tok.split_once('=') {
                         let idx = sp.resolve_dim(k.trim()).unwrap_or_else(|| die(&format!("unknown dim `{k}`")));
@@ -1404,7 +1410,7 @@ fn cmd_search(args: &[String]) {
                 (qv, None)
             } else {
                 let id = resolve_v(&sp, ver_spec.as_deref().unwrap_or("latest"));
-                let qv: Vec<f32> = (0..sp.dim).map(|d| vec[id].get(d)).collect();
+                let qv: Vec<f32> = (0..sp.dim()).map(|d| vec[id].get(d)).collect();
                 (qv, Some(id))
             };
             let k_req = (top_k + usize::from(ex.is_some())).min(sp.len());
@@ -1413,7 +1419,7 @@ fn cmd_search(args: &[String]) {
         }
         SpacePayload::Bitset(vec) => {
             let (qw, ex) = if let Some(qs) = query_spec {
-                let mut w = vec![0u64; sp.dim.div_ceil(64)];
+                let mut w = vec![0u64; sp.dim().div_ceil(64)];
                 for tok in qs.split(',') {
                     let k = tok.split_once('=').map_or(tok.trim(), |(k, _)| k.trim());
                     if !k.is_empty() {
@@ -1441,9 +1447,9 @@ fn cmd_search(args: &[String]) {
             "{:<4} {:<6} {:<16} {:>10.6}  {}",
             r + 1,
             idx,
-            sp.versions[idx].label.chars().take(16).collect::<String>(),
+            sp.versions()[idx].label.chars().take(16).collect::<String>(),
             score,
-            sp.versions[idx].note.chars().take(36).collect::<String>()
+            sp.versions()[idx].note.chars().take(36).collect::<String>()
         );
     }
 }
@@ -1497,20 +1503,22 @@ fn cmd_centroid(args: &[String]) {
         match sp.kind() {
             SpaceKind::Vector => {
                 let mut edits = Vec::new();
-                if let SpacePayload::Vector(ref vec) = sp.payload {
+                if let SpacePayload::Vector(ref vec) = *sp.payload() {
                     for (idx, &val) in cent.iter().enumerate() {
                         if vec[0].get(idx) != val {
                             edits.push((idx, val));
                         }
                     }
                 }
-                let id = sp.fork_vector(0, lbl.clone(), format!("exact centroid of {} versions", indices.len()), &edits).unwrap();
-                sp.save_to_path(path).unwrap();
+                let id = sp
+                    .fork_vector(0, lbl.clone(), format!("exact centroid of {} versions", indices.len()), &edits)
+                    .unwrap_or_else(|e| die(&format!("save-as failed: {e}")));
+                sp.save_to_path(path).unwrap_or_else(|e| die(&format!("save failed: {e}")));
                 println!("Saved centroid as version [{id}] `{lbl}` in `{path}`.");
             }
             SpaceKind::Bitset => {
                 let mut sets = Vec::new();
-                if let SpacePayload::Bitset(ref vec) = sp.payload {
+                if let SpacePayload::Bitset(ref vec) = *sp.payload() {
                     for (idx, &freq) in cent.iter().enumerate() {
                         let maj = freq >= 0.5;
                         if vec[0].get(idx) != maj {
@@ -1518,8 +1526,10 @@ fn cmd_centroid(args: &[String]) {
                         }
                     }
                 }
-                let id = sp.fork_bitset(0, lbl.clone(), format!("majority bitset of {} versions", indices.len()), &sets, &[]).unwrap();
-                sp.save_to_path(path).unwrap();
+                let id = sp
+                    .fork_bitset(0, lbl.clone(), format!("majority bitset of {} versions", indices.len()), &sets, &[])
+                    .unwrap_or_else(|e| die(&format!("save-as failed: {e}")));
+                sp.save_to_path(path).unwrap_or_else(|e| die(&format!("save failed: {e}")));
                 println!("Saved majority consensus bitset as version [{id}] `{lbl}` in `{path}`.");
             }
         }
@@ -1547,7 +1557,7 @@ fn cmd_anomaly(args: &[String]) {
     let t0 = Instant::now();
     if mode == "parent" {
         let mut steps: Vec<(usize, usize, f64)> = Vec::new();
-        for (id, vm) in sp.versions.iter().enumerate() {
+        for (id, vm) in sp.versions().iter().enumerate() {
             if let Some(p) = vm.parent {
                 steps.push((id, p, sp.pair_distance(p, id)));
             }
@@ -1575,7 +1585,7 @@ fn cmd_anomaly(args: &[String]) {
                 .first()
                 .map(|&(di, va, vb, _)| format!("{} ({:.2}->{:.2})", sp.dim_name(di), va, vb))
                 .unwrap_or_else(|| "-".into());
-            println!("{:<4} {:<6} {:<14} {:>10.4} {:>8.2}  {}", r + 1, id, sp.versions[id].label.chars().take(14).collect::<String>(), d, z, cause);
+            println!("{:<4} {:<6} {:<14} {:>10.4} {:>8.2}  {}", r + 1, id, sp.versions()[id].label.chars().take(14).collect::<String>(), d, z, cause);
         }
         return;
     }
@@ -1585,7 +1595,7 @@ fn cmd_anomaly(args: &[String]) {
     let cent = sp.exact_centroid_subset(&all_ids);
     let mut scores: Vec<(usize, f64, usize, f32)> = Vec::with_capacity(sp.len());
 
-    match &sp.payload {
+    match sp.payload() {
         SpacePayload::Vector(vec) => {
             // Use CK9 DAG-memoized dot product <cent, V_j> to compute exact ||V_j - cent||^2 = ||V_j||^2 + ||cent||^2 - 2<cent, V_j> in O(unique nodes)!
             let refs: Vec<&_> = vec.iter().collect();
@@ -1602,7 +1612,7 @@ fn cmd_anomaly(args: &[String]) {
                 let mut best_d = 0usize;
                 let mut best_diff = -1.0f32;
                 let mut best_signed = 0.0f32;
-                for d in 0..sp.dim {
+                for d in 0..sp.dim() {
                     let s = vec[id].get(d) - cent[d];
                     if s.abs() > best_diff {
                         best_diff = s.abs();
@@ -1616,7 +1626,7 @@ fn cmd_anomaly(args: &[String]) {
         }
         SpacePayload::Bitset(vec) => {
             // Majority consensus bitset
-            let mut maj_words = vec![0u64; sp.dim.div_ceil(64)];
+            let mut maj_words = vec![0u64; sp.dim().div_ceil(64)];
             for (d, &freq) in cent.iter().enumerate() {
                 if freq >= 0.5 {
                     maj_words[d >> 6] |= 1u64 << (d & 63);
@@ -1640,10 +1650,10 @@ fn cmd_anomaly(args: &[String]) {
     println!("{}", "-".repeat(86));
     for (r, &(id, dist, best_d, signed)) in scores.iter().take(top_k).enumerate() {
         let info = match sp.kind() {
-            SpaceKind::Vector => format!("{} ({:+.3})  {}", sp.dim_name(best_d), signed, sp.versions[id].note.chars().take(24).collect::<String>()),
-            SpaceKind::Bitset => sp.versions[id].note.chars().take(40).collect(),
+            SpaceKind::Vector => format!("{} ({:+.3})  {}", sp.dim_name(best_d), signed, sp.versions()[id].note.chars().take(24).collect::<String>()),
+            SpaceKind::Bitset => sp.versions()[id].note.chars().take(40).collect(),
         };
-        println!("{:<4} {:<6} {:<16} {:>11.4}  {}", r + 1, id, sp.versions[id].label.chars().take(16).collect::<String>(), dist, info);
+        println!("{:<4} {:<6} {:<16} {:>11.4}  {}", r + 1, id, sp.versions()[id].label.chars().take(16).collect::<String>(), dist, info);
     }
 }
 
@@ -1692,7 +1702,7 @@ fn cmd_gram(args: &[String]) {
         for c in r..m {
             let a = ids[r];
             let b = ids[c];
-            let val = match (&sp.payload, metric.as_str()) {
+            let val = match (sp.payload(), metric.as_str()) {
                 (SpacePayload::Vector(v), "dot") => v[a].dot(&v[b]),
                 (SpacePayload::Vector(v), "l2") => v[a].distance_squared(&v[b]).sqrt(),
                 (SpacePayload::Vector(v), _) => v[a].cosine(&v[b]),
@@ -1710,11 +1720,11 @@ fn cmd_gram(args: &[String]) {
         let mut w = BufWriter::new(File::create(&out_p).unwrap_or_else(|e| die(&format!("create `{out_p}`: {e}"))));
         write!(w, "version").unwrap();
         for &id in &ids {
-            write!(w, ",{}", sp.versions[id].label).unwrap();
+            write!(w, ",{}", sp.versions()[id].label).unwrap();
         }
         writeln!(w).unwrap();
         for r in 0..m {
-            write!(w, "{}", sp.versions[ids[r]].label).unwrap();
+            write!(w, "{}", sp.versions()[ids[r]].label).unwrap();
             for c in 0..m {
                 write!(w, ",{:.6}", mat[r * m + c]).unwrap();
             }
@@ -1726,11 +1736,11 @@ fn cmd_gram(args: &[String]) {
         println!("{}x{} Exact `{metric}` Matrix ({:.2} ms):", m, m, dt_ms);
         print!("{:<12}", "");
         for &id in &ids {
-            print!("{:>10}", sp.versions[id].label.chars().take(9).collect::<String>());
+            print!("{:>10}", sp.versions()[id].label.chars().take(9).collect::<String>());
         }
         println!();
         for r in 0..m {
-            print!("{:<12}", sp.versions[ids[r]].label.chars().take(11).collect::<String>());
+            print!("{:<12}", sp.versions()[ids[r]].label.chars().take(11).collect::<String>());
             for c in 0..m {
                 print!("{:>10.4}", mat[r * m + c]);
             }
