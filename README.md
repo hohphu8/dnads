@@ -99,6 +99,14 @@ print(dnads.top_k_cosine([1.0] * 16_384, [root, a, b], k=2, num_threads=4))
 dnads.save_v2_snapshot([root, a, b], "/tmp/demo.dnad")
 ```
 
+Runnable large-scale demos live in `examples/`:
+
+```bash
+python3 examples/crypto_market_demo.py   # Real Binance daily history -> dnads CLI
+python3 examples/agent_tree_50k.py       # 50,000 branching states x 100,000 dims (18.6 GiB raw -> 26.9 MiB)
+python3 examples/audience_1m_bitset.py   # 50,000 audience segments x 1,000,000 users (5.8 GiB raw)
+```
+
 ## Library Quick Start
 
 ```rust
@@ -170,7 +178,7 @@ let jaccard = s0.jaccard(&s1);
 Compile with `-C target-cpu=native` so AVX2/FMA and POPCNT instructions match the published measurements.
 
 ```bash
-# Run all 23 correctness tests + doc-tests
+# Run all correctness tests + doc-tests
 RUSTFLAGS="-C target-cpu=native" cargo test --release
 
 # CK3.5: 245-cell frontier, cold-cache audit (>10x LLC), APT sweep
