@@ -25,16 +25,47 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release --bin dnads-git
 # Exact 1-vs-K historical similarity search (footprint cosine + file-set Jaccard)
 ./target/release/dnads-git search /path/to/repo HEAD --max 2000 --top 5
 
-# Find past commits touching the same files / modules as a target commit
-./target/release/dnads-git related /path/to/repo HEAD --max 10000 --top 10
+# Find past commits touching the same files / modules (IDF-weighted, optional --no-merges)
+./target/release/dnads-git related /path/to/repo HEAD --max 10000 --top 10 --no-merges
+
+# PR / working-tree regression radar (volatility, bugfix density, and relevant past bugfixes)
+./target/release/dnads-git radar /path/to/repo --max 10000 --top 10 --no-merges
+
+# Add --cache to persist .git/dnads-cache.bin for instant reloads (0 git calls on same HEAD)
+./target/release/dnads-git stats /path/to/repo --max 10000 --cache
 
 # Export verified DAG snapshot to disk
 ./target/release/dnads-git snapshot /path/to/repo --out repo.dnad --max 2000
 ```
 
 Sample runs on real repositories (default tree-only mode, zero blob reads; pass `--lines` for `--numstat` line weights):
-- `redis/redis` (2,000 commits, 2,049 files): `git extract 277 ms`, DNADS build `2.51 ms`, `BitDeltaSet` snapshot `64.6 KiB` (`7.8x` vs raw), `drift` `2.74 ms`, `compare HEAD~500 HEAD` `8.93 us`.
+- `redis/redis` (2,000 commits, 2,049 files): `git extract 277 ms` (or `14.0 ms` from `--cache`), DNADS build `2.51 ms`, `BitDeltaSet` snapshot `64.6 KiB` (`7.8x` vs raw), `radar` `2.60 ms`, `compare HEAD~500 HEAD` `8.93 us`.
 - `php/php-src` (full 27-year history: 78,926 commits from 1999 to 2026, 36,367 files): DNADS build `125.6 ms` (~628K commits/s), `BitDeltaSet` `3.57 MiB` (`95.8x` vs raw), `AdaptiveV2` `90.7 MiB` (`120.7x` vs `10.7 GiB` raw); 1-vs-10,000 exact search in `9.46 ms` (cosine) / `1.40 ms` (file-set Jaccard).
+
+## Python Binding (Zero Dependencies, `ctypes` + Optional NumPy)
+
+`dnads` also builds a C-ABI shared library (`libdnads.so` / `libdnads.dylib` / `dnads.dll`) with a pure-stdlib Python wrapper in [python/dnads.py](python/dnads.py) (zero-copy fast path when `numpy.ndarray` is passed).
+
+```bash
+RUSTFLAGS="-C target-cpu=native" cargo build --release --lib
+python3 python/test_dnads.py
+```
+
+```python
+import sys
+sys.path.insert(0, "python")
+import dnads
+
+root = dnads.AdaptiveV2.from_array([1.0] * 16_384)
+a = root.fork()
+b = root.fork()
+a.set(42, 3.5)
+b.set(12_000, -2.0)
+
+print(a.dot(b), a.distance_squared(b))
+print(dnads.top_k_cosine([1.0] * 16_384, [root, a, b], k=2, num_threads=4))
+dnads.save_v2_snapshot([root, a, b], "/tmp/demo.dnad")
+```
 
 ## Library Quick Start
 
@@ -86,6 +117,7 @@ let jaccard = s0.jaccard(&s1);
 | `dnads::batch` | `BatchSearchEngine`: DAG-memoized 1-vs-K exact `score_all_dot`, `top_k_cosine` (single- and multi-threaded via `std::thread::scope`), `exact_centroid`, and `exact_gram_matrix`. |
 | `dnads::bitset` | `BitDeltaSet` and `BitBatchEngine`: exact integer Boolean XOR-delta algebra (`\|A ∩ B\| = (\|A\| + \|B\| - \|Δ_A ⊕ Δ_B\|) / 2`), plus `DenseBitset` and `RoaringCowBitmap` competitors. |
 | `dnads::storage` | Pointer-deduplicated binary DAG snapshots (`DNAD` format with FNV-1a-64 checksum, preserving `Arc::ptr_eq` sharing on reload) and append-only `DeltaWalWriter` / `replay_delta_wal` / `replay_delta_wal_recover`. |
+| `dnads::ffi` | Zero-dependency C-ABI (`cdylib`) exports for `AdaptiveV2`, `LineageBridge`, `BatchSearchEngine`, `BitDeltaSet`, and snapshots, paired with [python/dnads.py](python/dnads.py). |
 | `single_base`, `apt`, `fractal`, `pad`, `adaptive`, `bridge`, `baselines_ck6` | Frozen research checkpoints (CK1-CK6) kept intact as reproducible baselines. |
 
 ## Where it fits (and where it does not)
