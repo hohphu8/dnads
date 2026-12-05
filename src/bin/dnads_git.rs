@@ -17,6 +17,7 @@
 //! dnads-git drift    [repo] [--max N] [--top K] [--lines]
 //! dnads-git compare  [repo] <revA> <revB> [--max N] [--lines]
 //! dnads-git search   [repo] <rev> [--max N] [--top K] [--lines]
+//! dnads-git related  [repo] <rev> [--max N] [--top K]
 //! dnads-git snapshot [repo] --out <file.dnad> [--max N] [--lines]
 //! ```
 
@@ -54,6 +55,7 @@ struct RepoHistory {
     file_names: Vec<String>,
     file_sets: Vec<BitDeltaSet>,
     footprints: Vec<AdaptiveV2>,
+    touched_per_commit: Vec<Vec<usize>>,
     extract_ms: f64,
     build_ms: f64,
     used_lines: bool,
@@ -288,19 +290,23 @@ fn load_repo_history(repo: &str, max_commits: usize, use_lines: bool) -> RepoHis
 
     let mut file_sets = Vec::with_capacity(commits.len());
     let mut footprints = Vec::with_capacity(commits.len());
+    let mut touched_per_commit: Vec<Vec<usize>> = Vec::with_capacity(commits.len());
     file_sets.push(BitDeltaSet::from_words(dim, &base_words));
     let v2_cfg = AdaptiveV2Config {
         overlay_threshold: 64,
         ..AdaptiveV2Config::default()
     };
     footprints.push(AdaptiveV2::from_slice_with_config(&base_fp, v2_cfg));
+    touched_per_commit.push(Vec::new());
 
     for ci in 1..commits.len() {
         let mut fs_next = file_sets[ci - 1].fork();
         let mut fp_next = footprints[ci - 1].fork();
         let d = &diffs[ci];
+        let mut touched = Vec::with_capacity(d.added.len() + d.modified.len() + d.deleted.len());
 
         for &pid in &d.added {
+            touched.push(pid);
             fs_next.set(pid, true);
             if fp_next.get(pid) == 0.0 {
                 fp_next.set(pid, if use_lines { 0.5 } else { 1.0 });
@@ -311,6 +317,7 @@ fn load_repo_history(repo: &str, max_commits: usize, use_lines: bool) -> RepoHis
         let mut total_d = 0u64;
         if use_lines {
             for &(pid, a, del) in &d.numstat {
+                touched.push(pid);
                 total_a += a;
                 total_d += del;
                 let cur = fp_next.get(pid);
@@ -320,6 +327,7 @@ fn load_repo_history(repo: &str, max_commits: usize, use_lines: bool) -> RepoHis
             }
         } else {
             for &pid in &d.modified {
+                touched.push(pid);
                 let cur = fp_next.get(pid);
                 fp_next.set(pid, cur + 1.0);
                 fs_next.set(pid, true);
@@ -327,16 +335,20 @@ fn load_repo_history(repo: &str, max_commits: usize, use_lines: bool) -> RepoHis
         }
 
         for &pid in &d.deleted {
+            touched.push(pid);
             fs_next.set(pid, false);
             fp_next.set(pid, 0.0);
         }
+        touched.sort_unstable();
+        touched.dedup();
 
-        commits[ci].files_changed = d.added.len() + d.modified.len() + d.deleted.len();
+        commits[ci].files_changed = touched.len();
         commits[ci].lines_added = total_a;
         commits[ci].lines_deleted = total_d;
 
         file_sets.push(fs_next);
         footprints.push(fp_next);
+        touched_per_commit.push(touched);
     }
     let build_ms = t_bld.elapsed().as_secs_f64() * 1e3;
 
@@ -346,6 +358,7 @@ fn load_repo_history(repo: &str, max_commits: usize, use_lines: bool) -> RepoHis
         file_names,
         file_sets,
         footprints,
+        touched_per_commit,
         extract_ms,
         build_ms,
         used_lines: use_lines,
@@ -523,6 +536,80 @@ fn cmd_search(repo: &str, rev: &str, max_commits: usize, top_k: usize, use_lines
     }
 }
 
+fn cmd_related(repo: &str, rev: &str, max_commits: usize, top_k: usize) {
+    let h = load_repo_history(repo, max_commits, false);
+    let target = find_commit_idx(&h, repo, rev);
+    let target_files = &h.touched_per_commit[target];
+    if target_files.is_empty() {
+        println!(
+            "Commit {} [{}] touched 0 files in this window (root commit or empty commit).",
+            h.commits[target].short_hash, h.commits[target].date
+        );
+        return;
+    }
+
+    let t0 = Instant::now();
+    // Build a shared zero-base BitDeltaSet collection of per-commit touched files and score via BitBatchEngine.
+    let dim = h.file_names.len().max(1);
+    let zero_words = vec![0u64; dim.div_ceil(64)];
+    let zero_root = BitDeltaSet::from_words(dim, &zero_words);
+    let mut delta_sets = Vec::with_capacity(h.commits.len());
+    for touched in &h.touched_per_commit {
+        let mut ds = zero_root.fork();
+        for &pid in touched {
+            ds.set(pid, true);
+        }
+        delta_sets.push(ds);
+    }
+    let q_words = delta_sets[target].to_words();
+    let ds_refs: Vec<&BitDeltaSet> = delta_sets.iter().collect();
+    let overlaps = BitBatchEngine::score_all_intersection(&q_words, &ds_refs);
+
+    let t_len = target_files.len() as u64;
+    let mut ranked: Vec<(usize, u64, f64)> = overlaps
+        .into_iter()
+        .enumerate()
+        .filter(|&(i, ov)| i != target && ov > 0)
+        .map(|(i, ov)| {
+            let u = t_len + (h.touched_per_commit[i].len() as u64) - ov;
+            let jac = (ov as f64) / (u.max(1) as f64);
+            (i, ov, jac)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| b.1.cmp(&a.1)).then_with(|| b.0.cmp(&a.0)));
+    let query_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let tc = &h.commits[target];
+    println!(
+        "Related Historical Commits for {} [{}] ({} files touched) - {}",
+        tc.short_hash, tc.date, target_files.len(), tc.subject
+    );
+    let sample_paths: Vec<&str> = target_files.iter().take(4).map(|&id| h.file_names[id].as_str()).collect();
+    println!("  Target files: {}{}", sample_paths.join(", "), if target_files.len() > 4 { ", ..." } else { "" });
+    println!(
+        "\nTop-{} by Touched-File Delta Jaccard (scanned {} commits in {:.2} ms, {} matches):",
+        top_k.min(ranked.len()),
+        h.commits.len(),
+        query_ms,
+        ranked.len()
+    );
+    println!("{:<4} {:<9} {:<10} {:>7} {:>6}  {}", "Rank", "Commit", "Date", "Jaccard", "Shared", "Subject");
+    println!("{}", "-".repeat(92));
+    for (r, &(idx, ov, jac)) in ranked.iter().take(top_k).enumerate() {
+        let c = &h.commits[idx];
+        println!(
+            "{:<4} {:<9} {:<10} {:>7.4} {:>2}/{:<3}  {}",
+            r + 1,
+            c.short_hash,
+            c.date,
+            jac,
+            ov,
+            h.touched_per_commit[idx].len(),
+            c.subject.chars().take(50).collect::<String>()
+        );
+    }
+}
+
 fn cmd_snapshot(repo: &str, out_path: &str, max_commits: usize, use_lines: bool) {
     let h = load_repo_history(repo, max_commits, use_lines);
     let n = h.commits.len();
@@ -561,6 +648,7 @@ fn print_usage() {
          \x20 dnads-git drift    [repo] [--max N] [--top K] [--lines]\n\
          \x20 dnads-git compare  [repo] <revA> <revB> [--max N] [--lines]\n\
          \x20 dnads-git search   [repo] <rev> [--max N] [--top K] [--lines]\n\
+         \x20 dnads-git related  [repo] <rev> [--max N] [--top K]\n\
          \x20 dnads-git snapshot [repo] --out <file.dnad> [--max N] [--lines]"
     );
 }
@@ -626,6 +714,16 @@ fn main() {
                 cmd_search(".", &positional[0], max_commits, top_k, use_lines);
             } else if positional.len() >= 2 {
                 cmd_search(&positional[0], &positional[1], max_commits, top_k, use_lines);
+            } else {
+                print_usage();
+                exit(1);
+            }
+        }
+        "related" => {
+            if positional.len() == 1 {
+                cmd_related(".", &positional[0], max_commits, top_k);
+            } else if positional.len() >= 2 {
+                cmd_related(&positional[0], &positional[1], max_commits, top_k);
             } else {
                 print_usage();
                 exit(1);
