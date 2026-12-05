@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Run Rust integration tests and doc-tests
+        run: |
+          cargo test --release --tests
+          cargo test --release --doc
+
+      - name: Check rustdoc (zero warnings)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps
+
+      - name: Build shared library and run Python binding tests
+        run: |
+          cargo build --release --lib
+          python3 python/test_dnads.py
+
+      - name: Smoke-test dnads-git CLI
+        run: |
+          cargo build --release --bin dnads-git
+          ./target/release/dnads-git stats . --max 50
+          ./target/release/dnads-git drift . --max 50 --top 5
+          ./target/release/dnads-git radar . HEAD --max 50 --top 5
