@@ -653,9 +653,9 @@ fn cmd_drift(repo: &str, max_commits: usize, top_k: usize, use_lines: bool, use_
 
     println!("Top-{} Highest-Drift Commits in {repo} (analyzed {} commits in {:.2} ms):", top_k.min(step_drifts.len()), n, query_ms);
     if h.used_lines {
-        println!("{:<4} {:<9} {:<10} {:>8} {:>7} {:>9}  {}", "Rank", "Commit", "Date", "L2Drift", "FileDif", "+/-Lines", "Subject");
+        println!("{:<4} {:<9} {:<10} {:>8} {:>7} {:>9}  Subject", "Rank", "Commit", "Date", "L2Drift", "FileDif", "+/-Lines");
     } else {
-        println!("{:<4} {:<9} {:<10} {:>8} {:>7} {:>7}  {}", "Rank", "Commit", "Date", "L2Drift", "FileDif", "Touched", "Subject");
+        println!("{:<4} {:<9} {:<10} {:>8} {:>7} {:>7}  Subject", "Rank", "Commit", "Date", "L2Drift", "FileDif", "Touched");
     }
     println!("{}", "-".repeat(92));
     for (rank, &(idx, l2, ham)) in step_drifts.iter().take(top_k).enumerate() {
@@ -832,7 +832,7 @@ fn cmd_related(repo: &str, rev: &str, max_commits: usize, top_k: usize, no_merge
         query_ms,
         ranked.len()
     );
-    println!("{:<4} {:<9} {:<10} {:>7} {:>6}  {}", "Rank", "Commit", "Date", "IDFJac", "Shared", "Subject");
+    println!("{:<4} {:<9} {:<10} {:>7} {:>6}  Subject", "Rank", "Commit", "Date", "IDFJac", "Shared");
     println!("{}", "-".repeat(92));
     for (r, &(idx, ov, score)) in ranked.iter().take(top_k).enumerate() {
         let c = &h.commits[idx];
@@ -934,7 +934,7 @@ fn cmd_radar(
     }
 
     println!("\nTop-{} Most Relevant Past Bugfix / Revert Commits (IDF-weighted):", bug_hits.len());
-    println!("{:<4} {:<9} {:<10} {:>7} {:>6}  {}", "Rank", "Commit", "Date", "IDFJac", "Shared", "Subject");
+    println!("{:<4} {:<9} {:<10} {:>7} {:>6}  Subject", "Rank", "Commit", "Date", "IDFJac", "Shared");
     println!("{}", "-".repeat(92));
     for (r, &(idx, ov, score)) in bug_hits.iter().enumerate() {
         let c = &h.commits[idx];

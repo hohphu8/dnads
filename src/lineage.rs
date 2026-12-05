@@ -376,10 +376,10 @@ impl LineageBridge {
         self.stats.dense_cache_misses += 1;
         let (dot_uv, l2_uv) = Self::compute_base_pair(s_chunks, t_chunks);
         if self.max_dense_bridges > 0 {
-            if self.dense_cache.len() >= self.max_dense_bridges {
-                if let Some((&ek, _)) = self.dense_cache.iter().min_by_key(|(_, e)| e.last_access) {
-                    self.dense_cache.remove(&ek);
-                }
+            if self.dense_cache.len() >= self.max_dense_bridges
+                && let Some((&ek, _)) = self.dense_cache.iter().min_by_key(|(_, e)| e.last_access)
+            {
+                self.dense_cache.remove(&ek);
             }
             self.dense_cache.insert(
                 key,

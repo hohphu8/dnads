@@ -9,15 +9,15 @@
 //! `DenseOverlay` immutable `Arc<[u64; 64]>` + tiny sorted `u16` XOR overlay):
 //!
 //! - Exact cardinality in `O(1)`:
-//!     `|A| = |S| + signed_diff(A)`, where `signed_diff(A) = Σ_{i ∈ Δ_A} (1 - 2·S_i) ∈ Z`.
+//!   `|A| = |S| + signed_diff(A)`, where `signed_diff(A) = Σ_{i ∈ Δ_A} (1 - 2·S_i) ∈ Z`.
 //! - Exact Hamming distance / symmetric difference WITHOUT reading base `S`:
-//!     `|A ⊕ B| = |Δ_A ⊕ Δ_B|`
+//!   `|A ⊕ B| = |Δ_A ⊕ Δ_B|`
 //!   with `Arc::ptr_eq` Shared-Subtree Cancellation (`-> 0` in `O(1)`) and 2-level `DenseOverlay`
 //!   cancellation (`Arc::ptr_eq(la, lb) -> |o_A ⊕ o_B|` in `O(min(|o_A|, |o_B|))`).
 //! - Exact intersection, union, Jaccard, and Dice in pure integer arithmetic (ZERO float drift!):
-//!     `|A ∩ B| = (|A| + |B| - |A ⊕ B|) / 2`
-//!     `|A ∪ B| = |A| + |B| - |A ∩ B|`
-//!     `jaccard(A, B) = |A ∩ B| / |A ∪ B|`
+//!   `|A ∩ B| = (|A| + |B| - |A ⊕ B|) / 2`,
+//!   `|A ∪ B| = |A| + |B| - |A ∩ B|`,
+//!   `jaccard(A, B) = |A ∩ B| / |A ∪ B|`.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -426,8 +426,8 @@ impl BitRegion {
                 }
                 // Different LocalBitDelta: 64 POPCNT words (~25ns) + overlay XOR adjustment!
                 let mut xor_words = [0u64; BIT_CHUNK_WORDS];
-                for i in 0..BIT_CHUNK_WORDS {
-                    xor_words[i] = la.words[i] ^ lb.words[i];
+                for ((dst, &a_w), &b_w) in xor_words.iter_mut().zip(la.words.iter()).zip(lb.words.iter()) {
+                    *dst = a_w ^ b_w;
                 }
                 for &p in oa.iter() {
                     xor_words[(p >> 6) as usize] ^= 1u64 << (p & 63);
@@ -1052,8 +1052,8 @@ impl BitDeltaSet {
                     overlay,
                     ..
                 } => {
-                    for i in 0..BIT_CHUNK_WORDS {
-                        w[i] ^= local_delta.words[i];
+                    for (dst, &lw) in w.iter_mut().zip(local_delta.words.iter()) {
+                        *dst ^= lw;
                     }
                     for &p in overlay.iter() {
                         w[(p >> 6) as usize] ^= 1u64 << (p & 63);
@@ -1221,8 +1221,8 @@ impl BitBatchEngine {
     fn base_intersection(q_chunks: &[[u64; BIT_CHUNK_WORDS]], s_chunks: &[Arc<BitChunkBase>]) -> u64 {
         let mut acc = 0u64;
         for (qc, sc) in q_chunks.iter().zip(s_chunks.iter()) {
-            for i in 0..BIT_CHUNK_WORDS {
-                acc += (qc[i] & sc.words[i]).count_ones() as u64;
+            for (&qw, &sw) in qc.iter().zip(sc.words.iter()) {
+                acc += (qw & sw).count_ones() as u64;
             }
         }
         acc

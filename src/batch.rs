@@ -5,7 +5,7 @@
 //!
 //! 1. **1-vs-K Exact Dot / Cosine / L2 / Top-K Search (`score_all_dot`, `top_k_cosine`, `top_k_l2`)**:
 //!    Given an arbitrary external query vector `Q ∈ R^N` (unrelated to base `S`):
-//!      `<Q, V_j> = <Q, S> + <Q, Δ_j>`
+//!    `<Q, V_j> = <Q, S> + <Q, Δ_j>`
 //!    where `<Q, S>` is computed ONCE, and every shared `ThinDirNode`, `RegionNode`, `SubRegion`,
 //!    and `LocalDense` pointer in the DAG is evaluated against `Q` **AT MOST ONCE** via pointer memoization!
 //!    - Supports both single-threaded and zero-dependency multi-threaded (`std::thread::scope`) execution.

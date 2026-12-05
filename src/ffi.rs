@@ -9,6 +9,8 @@
 //! Handles returned by `*_from_*`, `*_fork`, `*_new`, `*_rebase`, and `*_take` must be freed
 //! exactly once using their matching `*_free` function.
 
+#![allow(clippy::missing_safety_doc)]
+
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::slice;
