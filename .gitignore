@@ -2,3 +2,5 @@
 /data/redis.git
 *.dnad
 *.dwal
+__pycache__/
+*.pyc
