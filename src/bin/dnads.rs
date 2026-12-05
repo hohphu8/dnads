@@ -323,9 +323,19 @@ fn cmd_import_csv(args: &[String]) {
 
     let t0 = Instant::now();
     let f = File::open(csv_path).unwrap_or_else(|e| die(&format!("open `{csv_path}`: {e}")));
-    let mut lines = BufReader::new(f).lines();
-    let header_line = lines.next().unwrap_or_else(|| die("empty CSV")).unwrap();
+    let mut raw_lines = BufReader::new(f).lines();
+    let header_line = raw_lines.next().unwrap_or_else(|| die("empty CSV")).unwrap();
     let headers: Vec<String> = header_line.split(delim).map(|s| s.trim().to_string()).collect();
+
+    // Buffer non-empty data rows so we can inspect row 0 for automatic label/parent/note detection.
+    let data_lines: Vec<String> = raw_lines
+        .map(|r| r.unwrap())
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if data_lines.is_empty() {
+        die("CSV contained no data rows");
+    }
+    let first_fields: Vec<&str> = data_lines[0].split(delim).map(|s| s.trim()).collect();
 
     let find_col = |spec: &Option<String>| -> Option<usize> {
         let s = spec.as_ref()?;
@@ -334,9 +344,60 @@ fn cmd_import_csv(args: &[String]) {
         }
         s.parse::<usize>().ok().filter(|&idx| idx < headers.len())
     };
-    let label_col = find_col(&label_col_spec);
-    let parent_col = find_col(&parent_col_spec);
-    let note_col = find_col(&note_col_spec);
+    let mut label_col = find_col(&label_col_spec);
+    let mut parent_col = find_col(&parent_col_spec);
+    let mut note_col = find_col(&note_col_spec);
+
+    // Smart auto-detection of non-numeric metadata columns when flags are omitted!
+    let mut auto_msgs: Vec<String> = Vec::new();
+    let is_non_numeric = |c: usize| -> bool {
+        first_fields
+            .get(c)
+            .is_some_and(|s| !s.is_empty() && s.parse::<f32>().is_err())
+    };
+    if parent_col.is_none()
+        && let Some(p) = headers
+            .iter()
+            .position(|h| h.eq_ignore_ascii_case("parent") || h.eq_ignore_ascii_case("parent_id"))
+        && Some(p) != label_col
+        && Some(p) != note_col
+    {
+        parent_col = Some(p);
+        auto_msgs.push(format!("parent={}", headers[p]));
+    }
+    if label_col.is_none() {
+        if let Some(c) = (0..headers.len()).find(|&c| {
+            Some(c) != parent_col
+                && Some(c) != note_col
+                && is_non_numeric(c)
+                && (kind == SpaceKind::Vector
+                    || matches!(
+                        headers[c].to_ascii_lowercase().as_str(),
+                        "label" | "id" | "date" | "time" | "timestamp" | "day" | "version" | "name"
+                    ))
+        }) {
+            label_col = Some(c);
+            auto_msgs.push(format!("label={}", headers[c]));
+        }
+    }
+    if note_col.is_none() {
+        if let Some(c) = (0..headers.len()).find(|&c| {
+            Some(c) != label_col
+                && Some(c) != parent_col
+                && is_non_numeric(c)
+                && (kind == SpaceKind::Vector
+                    || matches!(
+                        headers[c].to_ascii_lowercase().as_str(),
+                        "note" | "notes" | "desc" | "description" | "comment" | "status" | "event"
+                    ))
+        }) {
+            note_col = Some(c);
+            auto_msgs.push(format!("note={}", headers[c]));
+        }
+    }
+    if !auto_msgs.is_empty() {
+        println!("Auto-detected CSV metadata columns: {}", auto_msgs.join(", "));
+    }
 
     let data_cols: Vec<usize> = (0..headers.len())
         .filter(|&c| Some(c) != label_col && Some(c) != parent_col && Some(c) != note_col)
@@ -348,12 +409,7 @@ fn cmd_import_csv(args: &[String]) {
     let dim = dim_names.len();
 
     let mut space_opt: Option<DnadsSpace> = None;
-    let mut row_num = 0usize;
-    for line_res in lines {
-        let line = line_res.unwrap();
-        if line.trim().is_empty() {
-            continue;
-        }
+    for (row_num, line) in data_lines.iter().enumerate() {
         let fields: Vec<&str> = line.split(delim).map(|s| s.trim()).collect();
         let label = label_col
             .and_then(|c| fields.get(c))
@@ -418,7 +474,6 @@ fn cmd_import_csv(args: &[String]) {
                 }
             }
         }
-        row_num += 1;
     }
 
     let sp = space_opt.unwrap_or_else(|| die("CSV contained no data rows"));
