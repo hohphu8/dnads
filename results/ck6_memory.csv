@@ -1,0 +1,31 @@
+workload,structure,live_bytes,allocs
+CK6-A1_redis_tokens,DenseVec,77074000,501
+CK6-A1_redis_tokens,SortedSparseVec,195792528,1403
+CK6-A1_redis_tokens,PersistentSparseTrie,7045572,402391
+CK6-A1_redis_tokens,APT(B=16,L=64),9098296,66807
+CK6-A1_redis_tokens,DNADS (CK4.5),16360052,46938
+CK6-A1_redis_tokens,DNADS+ABB (CK5 reb250),8287351,69312
+CK6-A2_redis_files,DenseVec,21176000,2001
+CK6-A2_redis_files,SortedSparseVec,26726200,4309
+CK6-A2_redis_files,PersistentSparseTrie,124652,35093
+CK6-A2_redis_files,APT(B=16,L=64),213828,1337
+CK6-A2_redis_files,DNADS (CK4.5),327435,4202
+CK6-A2_redis_files,DNADS+ABB (CK5 reb250),342929,4792
+CK6-B_temporal_features,DenseVec,800832032,1002
+CK6-B_temporal_features,SortedSparseVec,1601640040,2037
+CK6-B_temporal_features,PersistentSparseTrie,2599828,453344
+CK6-B_temporal_features,APT(B=16,L=64),2094952,16455
+CK6-B_temporal_features,DNADS (CK4.5),2385972,9286
+CK6-B_temporal_features,DNADS+ABB (CK5 reb250),2568998,9906
+CK6-C_branching_sim,DenseVec,1001032032,1002
+CK6-C_branching_sim,SortedSparseVec,2002048048,2037
+CK6-C_branching_sim,PersistentSparseTrie,3160860,706650
+CK6-C_branching_sim,APT(B=16,L=64),2415240,18443
+CK6-C_branching_sim,DNADS (CK4.5),2329319,120290
+CK6-C_branching_sim,DNADS+ABB (CK5 reb250),2841410,120398
+CK6-D_ultrasparse_docs,DenseVec,400432032,1002
+CK6-D_ultrasparse_docs,SortedSparseVec,2112064,14001
+CK6-D_ultrasparse_docs,PersistentSparseTrie,3631456,1500001
+CK6-D_ultrasparse_docs,APT(B=16,L=64),7832336,58265
+CK6-D_ultrasparse_docs,DNADS (CK4.5),2558534,192462
+CK6-D_ultrasparse_docs,DNADS+ABB (CK5 reb250),2724718,192502
