@@ -1,6 +1,6 @@
 [package]
 name = "dnads"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 description = "DNADS: Difference-Native Algebraic Data Structures for persistent and evolving high-dimensional data"
 repository = "https://github.com/hohphu8/dnads"

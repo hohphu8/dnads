@@ -2,6 +2,18 @@
 
 All notable changes to `dnads` are recorded here.
 
+## [1.2.1] - 2026-12-05
+
+### Security & Hardening
+- `DnadsSpace` (`src/space.rs`): encapsulated internal fields (`dim`, `dim_names`, `versions`, `payload`) behind read-only accessors so lookup indices cannot drift out of sync.
+- `DnadsSpace::fork_vector` / `fork_bitset`: now reject out-of-bounds dimension/bit indices (`InvalidInput`) and duplicate version labels (`AlreadyExists`) instead of silently skipping or overwriting. Added `make_unique_label()` for importers.
+- `DnadsSpace::save_to_path`: atomic file replacement via sibling temp file, `sync_data()`, and `rename()`.
+- `src/storage.rs` & `src/space.rs`: hardened deserializers against untrusted/corrupted `.dnad` and `DNAD` inputs with allocation bounds, checked pool/parent indexing, and bitmap popcount/slice length validation.
+- Added hardening tests in `tests/space_correctness.rs` (OOB edits, duplicate labels, OOM-bomb payloads, invalid pool/parent indices, atomic save).
+
+### Changed
+- `dnads import csv`: automatically detects non-numeric `label`, `parent`, and `note` metadata columns when explicit flags are omitted.
+
 ## [1.2.0] - 2026-12-05
 
 ### Added
