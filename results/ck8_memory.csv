@@ -1,0 +1,12 @@
+workload,structure,retained_bytes,retained_mib
+redis_tokens_500,DenseVec,77074000,73.5035
+redis_tokens_500,APT(16,64),9098296,8.6768
+redis_tokens_500,CK4.5 AdaptiveFractal,16360052,15.6022
+redis_tokens_500,CK8-A DenseOverlay(48),9305756,8.8747
+redis_tokens_500,CK8-A DenseOverlay(96),7984200,7.6143
+100k_linear_1m,APT(16,64),177981712,169.7366
+100k_linear_1m,CK4.5 AdaptiveFractal,148578339,141.6953
+100k_linear_1m,CK8-A DenseOverlay(48),152812925,145.7338
+100k_tree_1m,APT(16,64),177931264,169.6885
+100k_tree_1m,CK4.5 AdaptiveFractal,55439644,52.8714
+100k_tree_1m,CK8-A DenseOverlay(48),60230164,57.4400
