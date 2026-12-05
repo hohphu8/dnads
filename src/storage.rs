@@ -38,6 +38,32 @@ const WAL_VERSION: u8 = 1;
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 
+// Deserialization safety bounds against hostile or corrupted input streams.
+const MAX_POOL_LEN: usize = 16_777_216;
+const MAX_CHUNK_SLICE: usize = 65_536;
+const MAX_WAL_EDITS: usize = 16_777_216;
+
+#[inline]
+fn check_bound(n: usize, max: usize, what: &str) -> io::Result<usize> {
+    if n > max {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("{what} length {n} exceeds safety limit {max}"),
+        ));
+    }
+    Ok(n)
+}
+
+#[inline]
+fn pool_get<T>(pool: &[Arc<T>], id: usize, what: &str) -> io::Result<Arc<T>> {
+    pool.get(id).map(Arc::clone).ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidData,
+            format!("{what} pool index {id} out of bounds (len={})", pool.len()),
+        )
+    })
+}
+
 #[inline]
 fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
@@ -205,7 +231,7 @@ impl<R: Read> HashReader<R> {
     }
 
     fn read_f32_box(&mut self) -> io::Result<Box<[f32]>> {
-        let n = self.read_u32()? as usize;
+        let n = check_bound(self.read_u32()? as usize, MAX_CHUNK_SLICE, "f32 slice")?;
         let mut raw = vec![0u8; n * 4];
         self.read_exact_hashed(&mut raw)?;
         let mut out = Vec::with_capacity(n);
@@ -216,7 +242,7 @@ impl<R: Read> HashReader<R> {
     }
 
     fn read_u16_box(&mut self) -> io::Result<Box<[u16]>> {
-        let n = self.read_u32()? as usize;
+        let n = check_bound(self.read_u32()? as usize, MAX_CHUNK_SLICE, "u16 slice")?;
         let mut raw = vec![0u8; n * 2];
         self.read_exact_hashed(&mut raw)?;
         let mut out = Vec::with_capacity(n);
@@ -608,8 +634,8 @@ pub fn load_adaptive_v2_snapshot<R: Read>(reader: R) -> io::Result<Vec<AdaptiveV
     }
 
     // 1. ChunkBase pool
-    let n_chunks = hr.read_u32()? as usize;
-    let mut chunks = Vec::with_capacity(n_chunks);
+    let n_chunks = check_bound(hr.read_u32()? as usize, MAX_POOL_LEN, "ChunkBase pool")?;
+    let mut chunks = Vec::with_capacity(n_chunks.min(4096));
     for _ in 0..n_chunks {
         let norm_sq = hr.read_f64()?;
         let data = hr.read_f32_box()?;
@@ -617,18 +643,24 @@ pub fn load_adaptive_v2_snapshot<R: Read>(reader: R) -> io::Result<Vec<AdaptiveV
     }
 
     // 2. V2BaseDir pool
-    let n_bases = hr.read_u32()? as usize;
-    let mut bases = Vec::with_capacity(n_bases);
+    let n_bases = check_bound(hr.read_u32()? as usize, MAX_POOL_LEN, "V2BaseDir pool")?;
+    let mut bases = Vec::with_capacity(n_bases.min(256));
     for _ in 0..n_bases {
         let dim = hr.read_u64()? as usize;
         let chunk_bits = hr.read_u32()?;
+        if !(8..=12).contains(&chunk_bits) {
+            return Err(Error::new(ErrorKind::InvalidData, "invalid chunk_bits in V2BaseDir"));
+        }
         let root_shift = hr.read_u32()?;
+        if root_shift > 28 || root_shift % 4 != 0 {
+            return Err(Error::new(ErrorKind::InvalidData, "invalid root_shift in V2BaseDir"));
+        }
         let norm_sq = hr.read_f64()?;
-        let c_len = hr.read_u32()? as usize;
-        let mut b_chunks = Vec::with_capacity(c_len);
+        let c_len = check_bound(hr.read_u32()? as usize, MAX_POOL_LEN, "V2BaseDir chunks")?;
+        let mut b_chunks = Vec::with_capacity(c_len.min(4096));
         for _ in 0..c_len {
             let cid = hr.read_u32()? as usize;
-            b_chunks.push(Arc::clone(&chunks[cid]));
+            b_chunks.push(pool_get(&chunks, cid, "ChunkBase")?);
         }
         bases.push(Arc::new(V2BaseDir {
             id: alloc_v2_base_id(),
@@ -642,8 +674,8 @@ pub fn load_adaptive_v2_snapshot<R: Read>(reader: R) -> io::Result<Vec<AdaptiveV
     }
 
     // 3. LocalDense pool
-    let n_ld = hr.read_u32()? as usize;
-    let mut local_denses = Vec::with_capacity(n_ld);
+    let n_ld = check_bound(hr.read_u32()? as usize, MAX_POOL_LEN, "LocalDense pool")?;
+    let mut local_denses = Vec::with_capacity(n_ld.min(4096));
     for _ in 0..n_ld {
         let c_local = hr.read_f64()?;
         let q_local = hr.read_f64()?;
@@ -656,18 +688,21 @@ pub fn load_adaptive_v2_snapshot<R: Read>(reader: R) -> io::Result<Vec<AdaptiveV
     }
 
     // 4. SubRegion pool
-    let n_subs = hr.read_u32()? as usize;
-    let mut subs = Vec::with_capacity(n_subs);
+    let n_subs = check_bound(hr.read_u32()? as usize, MAX_POOL_LEN, "SubRegion pool")?;
+    let mut subs = Vec::with_capacity(n_subs.min(4096));
     for _ in 0..n_subs {
         let stag = hr.read_u8()?;
         let c_sub = hr.read_f64()?;
         let q_sub = hr.read_f64()?;
         let sub = match stag {
             0 => {
-                let klen = hr.read_u32()? as usize;
+                let klen = check_bound(hr.read_u32()? as usize, 256, "SubRegion keys")?;
                 let mut keys = vec![0u8; klen];
                 hr.read_exact_hashed(&mut keys)?;
                 let deltas = hr.read_f32_box()?;
+                if keys.len() != deltas.len() {
+                    return Err(Error::new(ErrorKind::InvalidData, "SubRegion keys/deltas length mismatch"));
+                }
                 SubRegion::Sparse {
                     keys: keys.into_boxed_slice(),
                     deltas,
@@ -685,8 +720,8 @@ pub fn load_adaptive_v2_snapshot<R: Read>(reader: R) -> io::Result<Vec<AdaptiveV
     }
 
     // 5. RegionNode pool
-    let n_regs = hr.read_u32()? as usize;
-    let mut regs = Vec::with_capacity(n_regs);
+    let n_regs = check_bound(hr.read_u32()? as usize, MAX_POOL_LEN, "RegionNode pool")?;
+    let mut regs = Vec::with_capacity(n_regs.min(4096));
     for _ in 0..n_regs {
         let rtag = hr.read_u8()?;
         let reg = match rtag {
@@ -695,6 +730,9 @@ pub fn load_adaptive_v2_snapshot<R: Read>(reader: R) -> io::Result<Vec<AdaptiveV
                 let q_region = hr.read_f64()?;
                 let keys = hr.read_u16_box()?;
                 let deltas = hr.read_f32_box()?;
+                if keys.len() != deltas.len() {
+                    return Err(Error::new(ErrorKind::InvalidData, "RegionNode::Sparse keys/deltas mismatch"));
+                }
                 RegionNode::Sparse {
                     keys,
                     deltas,
@@ -708,11 +746,14 @@ pub fn load_adaptive_v2_snapshot<R: Read>(reader: R) -> io::Result<Vec<AdaptiveV
                 let total_sparse_entries = hr.read_u16()?;
                 let c_region = hr.read_f64()?;
                 let q_region = hr.read_f64()?;
-                let slen = hr.read_u32()? as usize;
+                let slen = check_bound(hr.read_u32()? as usize, 16, "RegionNode::Split subs")?;
+                if slen != bitmap.count_ones() as usize {
+                    return Err(Error::new(ErrorKind::InvalidData, "RegionNode::Split bitmap/subs mismatch"));
+                }
                 let mut r_subs = Vec::with_capacity(slen);
                 for _ in 0..slen {
                     let sid = hr.read_u32()? as usize;
-                    r_subs.push(Arc::clone(&subs[sid]));
+                    r_subs.push(pool_get(&subs, sid, "SubRegion")?);
                 }
                 RegionNode::Split {
                     bitmap,
@@ -731,8 +772,11 @@ pub fn load_adaptive_v2_snapshot<R: Read>(reader: R) -> io::Result<Vec<AdaptiveV
                 let q_region = hr.read_f64()?;
                 let keys = hr.read_u16_box()?;
                 let deltas = hr.read_f32_box()?;
+                if keys.len() != deltas.len() {
+                    return Err(Error::new(ErrorKind::InvalidData, "DenseOverlay keys/deltas mismatch"));
+                }
                 RegionNode::DenseOverlay {
-                    local_base: Arc::clone(&local_denses[lid]),
+                    local_base: pool_get(&local_denses, lid, "LocalDense")?,
                     keys,
                     deltas,
                     d_local_diff,
@@ -747,20 +791,23 @@ pub fn load_adaptive_v2_snapshot<R: Read>(reader: R) -> io::Result<Vec<AdaptiveV
     }
 
     // 6. ThinDirNode pool
-    let n_dirs = hr.read_u32()? as usize;
-    let mut dirs: Vec<Arc<ThinDirNode>> = Vec::with_capacity(n_dirs);
+    let n_dirs = check_bound(hr.read_u32()? as usize, MAX_POOL_LEN, "ThinDirNode pool")?;
+    let mut dirs: Vec<Arc<ThinDirNode>> = Vec::with_capacity(n_dirs.min(4096));
     for _ in 0..n_dirs {
         let dtag = hr.read_u8()?;
         let bitmap = hr.read_u16()?;
         let c_sum = hr.read_f64()?;
         let q_sum = hr.read_f64()?;
-        let clen = hr.read_u32()? as usize;
+        let clen = check_bound(hr.read_u32()? as usize, 16, "ThinDirNode children")?;
+        if clen != bitmap.count_ones() as usize {
+            return Err(Error::new(ErrorKind::InvalidData, "ThinDirNode bitmap/children mismatch"));
+        }
         let node = match dtag {
             0 => {
                 let mut r_vec = Vec::with_capacity(clen);
                 for _ in 0..clen {
                     let rid = hr.read_u32()? as usize;
-                    r_vec.push(Arc::clone(&regs[rid]));
+                    r_vec.push(pool_get(&regs, rid, "RegionNode")?);
                 }
                 ThinDirNode::Leaf {
                     bitmap,
@@ -773,7 +820,7 @@ pub fn load_adaptive_v2_snapshot<R: Read>(reader: R) -> io::Result<Vec<AdaptiveV
                 let mut c_vec = Vec::with_capacity(clen);
                 for _ in 0..clen {
                     let cid = hr.read_u32()? as usize;
-                    c_vec.push(Arc::clone(&dirs[cid]));
+                    c_vec.push(pool_get(&dirs, cid, "ThinDirNode")?);
                 }
                 ThinDirNode::Internal {
                     bitmap,
@@ -788,8 +835,8 @@ pub fn load_adaptive_v2_snapshot<R: Read>(reader: R) -> io::Result<Vec<AdaptiveV
     }
 
     // 7. Version table
-    let n_vers = hr.read_u32()? as usize;
-    let mut out = Vec::with_capacity(n_vers);
+    let n_vers = check_bound(hr.read_u32()? as usize, MAX_POOL_LEN, "AdaptiveV2 versions")?;
+    let mut out = Vec::with_capacity(n_vers.min(4096));
     for _ in 0..n_vers {
         let bid = hr.read_u32()? as usize;
         let rid = hr.read_u32()?;
@@ -803,11 +850,11 @@ pub fn load_adaptive_v2_snapshot<R: Read>(reader: R) -> io::Result<Vec<AdaptiveV
             overlay_threshold: hr.read_u32()? as usize,
         };
         out.push(AdaptiveV2 {
-            base_dir: Arc::clone(&bases[bid]),
+            base_dir: pool_get(&bases, bid, "V2BaseDir")?,
             root: if rid == u32::MAX {
                 None
             } else {
-                Some(Arc::clone(&dirs[rid as usize]))
+                Some(pool_get(&dirs, rid as usize, "ThinDirNode")?)
             },
             overridden_count,
             config,
@@ -1055,24 +1102,27 @@ pub fn load_bitset_snapshot<R: Read>(reader: R) -> io::Result<Vec<BitDeltaSet>> 
         return Err(Error::new(ErrorKind::InvalidData, "unsupported BitDeltaSet snapshot tag/version"));
     }
 
-    let n_chunks = hr.read_u32()? as usize;
-    let mut chunks = Vec::with_capacity(n_chunks);
+    let n_chunks = check_bound(hr.read_u32()? as usize, MAX_POOL_LEN, "BitChunkBase pool")?;
+    let mut chunks = Vec::with_capacity(n_chunks.min(4096));
     for _ in 0..n_chunks {
         let popcount = hr.read_u32()?;
         let words = hr.read_u64_fixed_64()?;
         chunks.push(Arc::new(BitChunkBase { words, popcount }));
     }
 
-    let n_bases = hr.read_u32()? as usize;
-    let mut bases = Vec::with_capacity(n_bases);
+    let n_bases = check_bound(hr.read_u32()? as usize, MAX_POOL_LEN, "BitBaseDir pool")?;
+    let mut bases = Vec::with_capacity(n_bases.min(256));
     for _ in 0..n_bases {
         let num_bits = hr.read_u64()? as usize;
         let total_popcount = hr.read_u64()?;
         let root_shift = hr.read_u32()?;
-        let clen = hr.read_u32()? as usize;
-        let mut bc = Vec::with_capacity(clen);
+        if root_shift > 28 || root_shift % 4 != 0 {
+            return Err(Error::new(ErrorKind::InvalidData, "invalid root_shift in BitBaseDir"));
+        }
+        let clen = check_bound(hr.read_u32()? as usize, MAX_POOL_LEN, "BitBaseDir chunks")?;
+        let mut bc = Vec::with_capacity(clen.min(4096));
         for _ in 0..clen {
-            bc.push(Arc::clone(&chunks[hr.read_u32()? as usize]));
+            bc.push(pool_get(&chunks, hr.read_u32()? as usize, "BitChunkBase")?);
         }
         bases.push(Arc::new(BitBaseDir {
             id: alloc_bit_base_id(),
@@ -1083,16 +1133,16 @@ pub fn load_bitset_snapshot<R: Read>(reader: R) -> io::Result<Vec<BitDeltaSet>> 
         }));
     }
 
-    let n_lds = hr.read_u32()? as usize;
-    let mut lds = Vec::with_capacity(n_lds);
+    let n_lds = check_bound(hr.read_u32()? as usize, MAX_POOL_LEN, "LocalBitDelta pool")?;
+    let mut lds = Vec::with_capacity(n_lds.min(4096));
     for _ in 0..n_lds {
         let popcount = hr.read_u32()?;
         let words = hr.read_u64_fixed_64()?;
         lds.push(Arc::new(LocalBitDelta { words, popcount }));
     }
 
-    let n_regs = hr.read_u32()? as usize;
-    let mut regs = Vec::with_capacity(n_regs);
+    let n_regs = check_bound(hr.read_u32()? as usize, MAX_POOL_LEN, "BitRegion pool")?;
+    let mut regs = Vec::with_capacity(n_regs.min(4096));
     for _ in 0..n_regs {
         let rtag = hr.read_u8()?;
         let reg = match rtag {
@@ -1107,7 +1157,7 @@ pub fn load_bitset_snapshot<R: Read>(reader: R) -> io::Result<Vec<BitDeltaSet>> 
                 let signed_diff = hr.read_i32()?;
                 let overlay = hr.read_u16_box()?;
                 BitRegion::DenseOverlay {
-                    local_delta: Arc::clone(&lds[lid]),
+                    local_delta: pool_get(&lds, lid, "LocalBitDelta")?,
                     overlay,
                     flip_count,
                     signed_diff,
@@ -1118,18 +1168,21 @@ pub fn load_bitset_snapshot<R: Read>(reader: R) -> io::Result<Vec<BitDeltaSet>> 
         regs.push(Arc::new(reg));
     }
 
-    let n_dirs = hr.read_u32()? as usize;
-    let mut dirs: Vec<Arc<BitDirNode>> = Vec::with_capacity(n_dirs);
+    let n_dirs = check_bound(hr.read_u32()? as usize, MAX_POOL_LEN, "BitDirNode pool")?;
+    let mut dirs: Vec<Arc<BitDirNode>> = Vec::with_capacity(n_dirs.min(4096));
     for _ in 0..n_dirs {
         let dtag = hr.read_u8()?;
         let bitmap = hr.read_u16()?;
         let signed_diff = hr.read_i64()?;
         let flip_count = hr.read_u64()?;
-        let clen = hr.read_u32()? as usize;
+        let clen = check_bound(hr.read_u32()? as usize, 16, "BitDirNode children")?;
+        if clen != bitmap.count_ones() as usize {
+            return Err(Error::new(ErrorKind::InvalidData, "BitDirNode bitmap/children mismatch"));
+        }
         let node = match dtag {
             0 => {
                 let mut rv = Vec::with_capacity(clen);
-                for _ in 0..clen { rv.push(Arc::clone(&regs[hr.read_u32()? as usize])); }
+                for _ in 0..clen { rv.push(pool_get(&regs, hr.read_u32()? as usize, "BitRegion")?); }
                 BitDirNode::Leaf {
                     bitmap,
                     regions: rv.into_boxed_slice(),
@@ -1139,7 +1192,7 @@ pub fn load_bitset_snapshot<R: Read>(reader: R) -> io::Result<Vec<BitDeltaSet>> 
             }
             1 => {
                 let mut cv = Vec::with_capacity(clen);
-                for _ in 0..clen { cv.push(Arc::clone(&dirs[hr.read_u32()? as usize])); }
+                for _ in 0..clen { cv.push(pool_get(&dirs, hr.read_u32()? as usize, "BitDirNode")?); }
                 BitDirNode::Internal {
                     bitmap,
                     children: cv.into_boxed_slice(),
@@ -1152,8 +1205,8 @@ pub fn load_bitset_snapshot<R: Read>(reader: R) -> io::Result<Vec<BitDeltaSet>> 
         dirs.push(Arc::new(node));
     }
 
-    let n_vers = hr.read_u32()? as usize;
-    let mut out = Vec::with_capacity(n_vers);
+    let n_vers = check_bound(hr.read_u32()? as usize, MAX_POOL_LEN, "BitDeltaSet versions")?;
+    let mut out = Vec::with_capacity(n_vers.min(4096));
     for _ in 0..n_vers {
         let bid = hr.read_u32()? as usize;
         let rid = hr.read_u32()?;
@@ -1164,8 +1217,8 @@ pub fn load_bitset_snapshot<R: Read>(reader: R) -> io::Result<Vec<BitDeltaSet>> 
             overlay_threshold: hr.read_u32()? as usize,
         };
         out.push(BitDeltaSet {
-            base_dir: Arc::clone(&bases[bid]),
-            root: if rid == u32::MAX { None } else { Some(Arc::clone(&dirs[rid as usize])) },
+            base_dir: pool_get(&bases, bid, "BitBaseDir")?,
+            root: if rid == u32::MAX { None } else { Some(pool_get(&dirs, rid as usize, "BitDirNode")?) },
             overridden_count,
             config,
         });
@@ -1247,7 +1300,11 @@ pub fn replay_delta_wal<R: Read>(mut reader: R, versions: &mut Vec<AdaptiveV2>) 
             Err(e) => return Err(e),
         }
         let parent_idx = u32::from_le_bytes(head[0..4].try_into().unwrap()) as usize;
-        let n_edits = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
+        let n_edits = check_bound(
+            u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize,
+            MAX_WAL_EDITS,
+            "WAL edits",
+        )?;
         if parent_idx >= versions.len() {
             return Err(Error::new(
                 ErrorKind::InvalidData,
@@ -1304,7 +1361,7 @@ pub fn replay_delta_wal_recover<R: Read>(
         }
         let parent_idx = u32::from_le_bytes(head[0..4].try_into().unwrap()) as usize;
         let n_edits = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
-        if parent_idx >= versions.len() {
+        if parent_idx >= versions.len() || n_edits > MAX_WAL_EDITS {
             return Ok((count, true));
         }
 
