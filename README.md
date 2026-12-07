@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/hohphu8/dnads/actions/workflows/ci.yml/badge.svg)](https://github.com/hohphu8/dnads/actions/workflows/ci.yml)
 
-Difference-Native Algebraic Data Structures in Rust (zero external dependencies).
+An embedded analytics engine for evolving and branching data, built on Difference-Native Algebraic Data Structures in Rust (zero external dependencies).
 
 `dnads` stores persistent, branching high-dimensional vectors and bitsets as structural deltas, and runs exact linear-algebraic and set queries (`dot`, `distance_squared`, `cosine`, `hamming_distance`, `jaccard`, `top_k_cosine`, `top_k_jaccard`, `exact_centroid`, `exact_gram_matrix`) directly over those deltas without decompressing snapshots first.
 
-The repository includes the library (`dnads`), the universal CLI (`dnads`), a specialized Git analyzer (`dnads-git`), a zero-dependency Python binding (`python/dnads.py`), all historical research baselines (CK1 through CK11), and the raw benchmark CSVs and notes in [PAPER.md](PAPER.md).
+The repository includes the library (`dnads`), the universal CLI and stdio MCP server (`dnads`), a specialized Git analyzer (`dnads-git`), a zero-dependency Python binding (`python/dnads.py`), runnable domain demos in `examples/`, all historical research baselines (CK1 through CK11), and the raw benchmark CSVs and notes in [PAPER.md](PAPER.md).
 
 ## Universal `dnads` CLI (CSV, JSONL, Git, Vector & Bitset Spaces)
 
@@ -37,6 +37,36 @@ dnads search     market.dnad --query BTC=69000,ETH=2150 --top 5
 dnads centroid   market.dnad --top 10 --save-as week_mean
 dnads gram       market.dnad --last 8 --metric cosine --out gram.csv
 ```
+
+## MCP Server for AI Coding Agents (`dnads mcp`)
+
+`dnads mcp` runs a zero-dependency stdio JSON-RPC 2.0 Model Context Protocol (`2024-11-05`) server that gives coding agents (Claude Code, Codex, Cursor, Antigravity, etc.) sub-millisecond historical repository intelligence and `.dnad` space analytics without embeddings, vector DB servers, or LLM indexing tokens.
+
+```json
+{
+  "mcpServers": {
+    "dnads": {
+      "command": "dnads",
+      "args": ["mcp", "--repo", "/path/to/repo", "--max", "20000"]
+    }
+  }
+}
+```
+
+Exposed MCP tools:
+- Repository intelligence (`--first-parent` scope, cached in `.git/dnads-repo-index.bin`): `dnads_repo_context` (per-file volatility & bugfix rate, co-changed coupled files, IDF-weighted relevant past bugfixes, structural shocks), `dnads_repo_compare`, `dnads_repo_drift`, `dnads_repo_stats`, and `dnads_repo_verify_tree` (audits 100% file-set parity against `git ls-tree -r --name-only`).
+- Universal `.dnad` spaces (`--space <file.dnad>` or `space_path` argument): `dnads_space_stats`, `dnads_space_search`, `dnads_space_compare`, `dnads_space_anomaly`.
+
+Measured head-to-head on `php/php-src` (20,000 `--first-parent` commits, 30,717 paths, `ext/ffi/ffi.c`, `ls-tree` parity `26,181 / 26,181 = 100%`, reproducible via `examples/mcp_repo_benchmark.py`):
+
+| Query | `git` CLI | Indexed SQLite (`14.5 MiB`) | `dnads mcp` (server / stdio RTT) |
+|---|---|---|---|
+| Single-file commit list (152 hits) | `1,231.0 ms` | (included below) | (included below) |
+| Pre-edit context (volatility + co-change + bugfixes) | N/A | `1.48 ms` | `1.21-1.84 ms` / `3.32 ms` |
+| Whole-tree compare (`oldest` vs `HEAD`, 26K files) | `1,139.2 ms` | N/A (no tree snapshots) | `0.435 ms` / `1.37 ms` |
+| Full-history structural tree drift (20,000 steps) | N/A | N/A (no tree snapshots) | `11.05 ms` / `12.03 ms` |
+
+Honest tradeoff: for pure per-file inverted lookups (`co-change` / `bugfixes`), indexed SQLite and `dnads mcp` are both ~1.5 ms (~700x faster than `git log`). Where DNADS adds distinct value is keeping exact whole-repo `BitDeltaSet` tree snapshots and `AdaptiveV2` churn footprints resident alongside postings for sub-millisecond cross-commit tree comparisons (`2,600x` faster than `git diff`) and full-history drift scans.
 
 ## Try `dnads-git` on any local Git repository
 
@@ -99,12 +129,14 @@ print(dnads.top_k_cosine([1.0] * 16_384, [root, a, b], k=2, num_threads=4))
 dnads.save_v2_snapshot([root, a, b], "/tmp/demo.dnad")
 ```
 
-Runnable large-scale demos live in `examples/`:
+Runnable demos and benchmarks live in `examples/`:
 
 ```bash
-python3 examples/crypto_market_demo.py   # Real Binance daily history -> dnads CLI
-python3 examples/agent_tree_50k.py       # 50,000 branching states x 100,000 dims (18.6 GiB raw -> 26.9 MiB)
-python3 examples/audience_1m_bitset.py   # 50,000 audience segments x 1,000,000 users (5.8 GiB raw)
+python3 examples/crypto_market_demo.py        # Real closed Binance daily history (--mode prices|returns) -> dnads CLI
+python3 examples/permission_time_machine.py   # Enterprise IAM / RBAC policy history (1,500 deploys x 2,048 entitlements)
+python3 examples/agent_tree_50k.py            # 50,000 branching states x 100,000 dims (18.6 GiB raw -> 26.9 MiB disk, +98 MiB RSS)
+python3 examples/audience_1m_bitset.py        # 50,000 versioned segments x 1,000,000 users (5.8 GiB raw -> +59 MiB RSS)
+python3 examples/mcp_repo_benchmark.py        # Live stdio MCP client + benchmark vs git CLI and SQLite
 ```
 
 ## Library Quick Start
@@ -158,6 +190,8 @@ let jaccard = s0.jaccard(&s1);
 | `dnads::bitset` | `BitDeltaSet` and `BitBatchEngine`: exact integer Boolean XOR-delta algebra (`\|A ∩ B\| = (\|A\| + \|B\| - \|Δ_A ⊕ Δ_B\|) / 2`), plus `DenseBitset` and `RoaringCowBitmap` competitors. |
 | `dnads::storage` | Pointer-deduplicated binary DAG snapshots (`DNAD` format with FNV-1a-64 checksum, preserving `Arc::ptr_eq` sharing on reload) and append-only `DeltaWalWriter` / `replay_delta_wal` / `replay_delta_wal_recover`. |
 | `dnads::space` | `DnadsSpace`: universal single-file `.dnad` container (`DSPC` v1) combining `AdaptiveV2` / `BitDeltaSet` DAGs with version labels, parent lineage, named dimensions, and analytics powering the global `dnads` CLI. |
+| `dnads::repo_index` | `RepoIndex`: persistent Git repository intelligence index combining `BitDeltaSet` tree snapshots, `AdaptiveV2` churn footprints, and inverted postings for pre-edit co-change, bugfix context, and `ls-tree` parity audits. |
+| `dnads::mcp` | `McpServer`: zero-dependency stdio JSON-RPC 2.0 MCP server (`2024-11-05`) exposing repository intelligence and `.dnad` space tools to AI coding agents (`dnads mcp`). |
 | `dnads::ffi` | Zero-dependency C-ABI (`cdylib`) exports for `AdaptiveV2`, `LineageBridge`, `BatchSearchEngine`, `BitDeltaSet`, and snapshots, paired with [python/dnads.py](python/dnads.py). |
 | `single_base`, `apt`, `fractal`, `pad`, `adaptive`, `bridge`, `baselines_ck6` | Frozen research checkpoints (CK1-CK6) kept intact as reproducible baselines. |
 
