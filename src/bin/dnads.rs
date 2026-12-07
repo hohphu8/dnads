@@ -39,6 +39,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::process::{Command, exit};
 use std::time::Instant;
 
+use dnads::mcp::{McpConfig, McpServer};
 use dnads::space::{DnadsSpace, SpaceKind, SpacePayload};
 use dnads::AlgebraVec;
 
@@ -1749,6 +1750,40 @@ fn cmd_gram(args: &[String]) {
     }
 }
 
+fn cmd_mcp(args: &[String]) {
+    let mut cfg = McpConfig::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo" => {
+                i += 1;
+                cfg.default_repo = Some(args.get(i).unwrap_or_else(|| die("missing --repo")).clone());
+            }
+            "--space" => {
+                i += 1;
+                cfg.default_space = Some(args.get(i).unwrap_or_else(|| die("missing --space")).clone());
+            }
+            "--max" => {
+                i += 1;
+                cfg.max_commits = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| die("bad --max"));
+            }
+            "--no-cache" => cfg.use_cache = false,
+            "--cache" => cfg.use_cache = true,
+            other => die(&format!("unknown flag `{other}` for `dnads mcp`")),
+        }
+        i += 1;
+    }
+
+    let mut server = McpServer::new(cfg)
+        .unwrap_or_else(|e| die(&format!("failed to initialize MCP server: {e}")));
+    if let Err(e) = server.run_stdio() {
+        die(&format!("MCP stdio loop error: {e}"));
+    }
+}
+
 fn print_usage() {
     eprintln!(
         "dnads - Universal Persistent Delta-Algebra CLI (v1.2)\n\
@@ -1774,7 +1809,10 @@ fn print_usage() {
          \x20 dnads search     <space.dnad> (<ver> | --query k=v,...) [--top K] [--threads T]\n\
          \x20 dnads centroid   <space.dnad> [--range a..b] [--top K] [--save-as <label>]\n\
          \x20 dnads anomaly    <space.dnad> [--top K] [--mode centroid|parent]\n\
-         \x20 dnads gram       <space.dnad> [--last M | --versions a,b,c] [--metric cosine|dot|l2|jaccard] [--out matrix.csv]"
+         \x20 dnads gram       <space.dnad> [--last M | --versions a,b,c] [--metric cosine|dot|l2|jaccard] [--out matrix.csv]\n\
+         \n\
+         AI Agent MCP Server (stdio JSON-RPC 2.0):\n\
+         \x20 dnads mcp        [--repo <git-repo>] [--max N] [--space <space.dnad>] [--no-cache]"
     );
 }
 
@@ -1814,6 +1852,7 @@ fn main() {
         "centroid" => cmd_centroid(&args[1..]),
         "anomaly" => cmd_anomaly(&args[1..]),
         "gram" => cmd_gram(&args[1..]),
+        "mcp" => cmd_mcp(&args[1..]),
         other => die(&format!("unknown command `{other}` (run `dnads --help`)")),
     }
 }

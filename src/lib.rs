@@ -62,7 +62,9 @@ pub mod bridge;
 pub mod ffi;
 pub mod fractal;
 pub mod lineage;
+pub mod mcp;
 pub mod pad;
+pub mod repo_index;
 pub mod single_base;
 pub mod space;
 pub mod storage;
@@ -75,6 +77,11 @@ pub use bitset::{
 };
 pub use bridge::{BridgeRegistry, BridgeStats};
 pub use lineage::{LineageBridge, LineageStats};
+pub use mcp::{McpConfig, McpServer};
+pub use repo_index::{
+    CoChangedFile, CommitInfo, FileVolatility, RelatedCommit, RepoCompareReport, RepoContextReport,
+    RepoIndex, StructuralDrift, TreeVerifyReport,
+};
 pub use space::{DnadsSpace, SpaceKind, SpacePayload, VersionMeta};
 pub use storage::{
     DeltaWalWriter, SnapshotStats, load_adaptive_v2_snapshot, load_bitset_snapshot,
