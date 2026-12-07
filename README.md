@@ -54,19 +54,22 @@ dnads gram       market.dnad --last 8 --metric cosine --out gram.csv
 ```
 
 Exposed MCP tools:
-- Repository intelligence (`--first-parent` scope, cached in `.git/dnads-repo-index.bin`): `dnads_repo_context` (per-file volatility & bugfix rate, co-changed coupled files, IDF-weighted relevant past bugfixes, structural shocks), `dnads_repo_compare`, `dnads_repo_drift`, `dnads_repo_stats`, and `dnads_repo_verify_tree` (audits 100% file-set parity against `git ls-tree -r --name-only`).
+- Repository intelligence (`--first-parent` scope, cached in `.git/dnads-repo-index.bin`, auto-refreshes whenever `HEAD` moves; pass `--at <rev>` to pin history for leak-free replay): `dnads_repo_context` (per-file volatility & bugfix rate, co-changed coupled files, IDF-weighted relevant past bugfixes, structural shocks), `dnads_repo_compare`, `dnads_repo_drift`, `dnads_repo_stats`, and `dnads_repo_verify_tree` (audits single or multi-revision `sample_count` file-set parity against `git ls-tree -r --name-only`, including merge commits).
 - Universal `.dnad` spaces (`--space <file.dnad>` or `space_path` argument): `dnads_space_stats`, `dnads_space_search`, `dnads_space_compare`, `dnads_space_anomaly`.
 
-Measured head-to-head on `php/php-src` (20,000 `--first-parent` commits, 30,717 paths, `ext/ffi/ffi.c`, `ls-tree` parity `26,181 / 26,181 = 100%`, reproducible via `examples/mcp_repo_benchmark.py`):
+Measured apples-to-apples on `php/php-src` (20,000 `--first-parent` commits, 30,717 paths, `ext/ffi/ffi.c`; multi-revision `ls-tree` audit: **`100/100` revisions exact including `65` merge commits**, reproducible via `examples/mcp_repo_benchmark.py`):
 
-| Query | `git` CLI | Indexed SQLite (`14.5 MiB`) | `dnads mcp` (server / stdio RTT) |
+| Query | `git` CLI | Indexed SQLite+IDF (`17.6 MiB`) | `dnads mcp` (server / stdio RTT) |
 |---|---|---|---|
-| Single-file commit list (152 hits) | `1,231.0 ms` | (included below) | (included below) |
-| Pre-edit context (volatility + co-change + bugfixes) | N/A | `1.48 ms` | `1.21-1.84 ms` / `3.32 ms` |
-| Whole-tree compare (`oldest` vs `HEAD`, 26K files) | `1,139.2 ms` | N/A (no tree snapshots) | `0.435 ms` / `1.37 ms` |
-| Full-history structural tree drift (20,000 steps) | N/A | N/A (no tree snapshots) | `11.05 ms` / `12.03 ms` |
+| Single-file commit list (152 hits) | `1,653.7 ms` | (included below) | (included below) |
+| Pre-edit context (IDF-weighted bugfixes + Jaccard co-change) | N/A | `2.39 ms` | `0.80 ms` / `5.65 ms` |
+| File-set presence diff (`git diff --diff-filter=AD`) | `121.6 ms` | N/A (no tree snapshots) | `0.67 ms` / `6.46 ms` |
+| File-set Jaccard + Hamming (`2x git ls-tree`) | `93.8 ms` | N/A (no tree snapshots) | `0.67 ms` / `6.46 ms` |
+| Full-history structural tree drift (20,000 steps) | N/A | N/A (no tree snapshots) | `7.88 ms` / `16.05 ms` |
 
-Honest tradeoff: for pure per-file inverted lookups (`co-change` / `bugfixes`), indexed SQLite and `dnads mcp` are both ~1.5 ms (~700x faster than `git log`). Where DNADS adds distinct value is keeping exact whole-repo `BitDeltaSet` tree snapshots and `AdaptiveV2` churn footprints resident alongside postings for sub-millisecond cross-commit tree comparisons (`2,600x` faster than `git diff`) and full-history drift scans.
+Honest tradeoffs & leak-free localization evaluation (`examples/eval_bug_localization.py`, strict cutoff `<= fix~1`, zero future leakage):
+- Across **100 real multi-source `php-src` bugfixes** (predicting hidden companion C/H/stub files from 1 starting file): `dnads_cochange` beats raw unfiltered co-change (`Hit@1 41.0%` vs `17.0%`, which gets polluted by `NEWS` and merges) and `same_dir_recent` (`31.0%`). Combining DNADS with directory fallback (`dnads+dir_fallback`) reaches `Hit@1 44.0%` and `MRR 0.530` (vs `0.460` for `same_dir_recent`). However, pure `dnads_cochange` has lower `Recall@10` (`48.8%` vs `71.0%`) on newer modules with few prior co-changes, so it works best as a high-precision first-look companion signal alongside normal directory/grep search.
+- On a small 4-task leak-free live coding-agent A/B pilot (`php-src` snapshots at `fix~1`, no `.git`), the DNADS-assisted agent recovered `7/10` ground-truth source files vs `6/10` for control (both `4/4` root-cause accuracy; avg time `322 s` vs `287 s` due to extra cross-file checks). Larger `N=20-50` test-executed agent evaluations remain future work.
 
 ## Try `dnads-git` on any local Git repository
 
@@ -136,7 +139,8 @@ python3 examples/crypto_market_demo.py        # Real closed Binance daily histor
 python3 examples/permission_time_machine.py   # Enterprise IAM / RBAC policy history (1,500 deploys x 2,048 entitlements)
 python3 examples/agent_tree_50k.py            # 50,000 branching states x 100,000 dims (18.6 GiB raw -> 26.9 MiB disk, +98 MiB RSS)
 python3 examples/audience_1m_bitset.py        # 50,000 versioned segments x 1,000,000 users (5.8 GiB raw -> +59 MiB RSS)
-python3 examples/mcp_repo_benchmark.py        # Live stdio MCP client + benchmark vs git CLI and SQLite
+python3 examples/mcp_repo_benchmark.py        # Live stdio MCP client + 100-rev parity audit + fair SQLite+IDF / git benchmark
+python3 examples/eval_bug_localization.py     # Leak-free 100-bugfix co-file localization eval (strict <= fix~1 cutoff)
 ```
 
 ## Library Quick Start
