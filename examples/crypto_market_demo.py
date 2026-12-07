@@ -2,17 +2,25 @@
 """
 Real-world Case #2: Historical Crypto Market Analog & Crash Detector (Binance Public API -> dnads CLI).
 
-Fetches real daily OHLCV closes from Binance public API (no API key required) for major coins,
-indexes each asset to 100.0 on day 0 (so high-price coins like BTC do not drown out mid-cap assets),
-writes `/tmp/crypto_real.csv`, imports into `/tmp/crypto_real.dnad`, and runs `dnads` analytics:
+Fetches real closed daily OHLCV bars from Binance public API (no API key required) for major coins,
+drops the still-open current day bar, writes `/tmp/crypto_real.csv`, imports into `/tmp/crypto_real.dnad`,
+and runs `dnads` analytics:
   - `dnads anomaly --mode parent` (automatically surfaces real historical crash / rally days)
   - `dnads anomaly --mode centroid` (most extreme regime days)
   - `dnads search` (exact historical market analog search)
-  - `dnads gram` (regime similarity matrix)
+  - `dnads compare` (exact structural diff between dates)
+
+Supports two feature modes:
+  --mode prices   Normalized cumulative price index (day 0 = 100.0 for each asset).
+  --mode returns  Daily log-returns (%) + 14-day rolling volatility (%) for market-regime analogs.
+
+Note: On a small 20-dim fully-dense table where every dimension changes every day, `.dnad` metadata
+overhead is larger than raw f32 bytes; compression shines on high-dimensional or sparse/branching workloads.
 """
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -40,8 +48,10 @@ def fetch_daily_closes(symbol: str, limit: int = 1000):
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 rows = json.loads(resp.read().decode("utf-8"))
+            # Drop the final candle because today's daily bar may still be open/incomplete.
+            closed_rows = rows[:-1] if len(rows) > 1 else rows
             out = {}
-            for r in rows:
+            for r in closed_rows:
                 day = datetime.fromtimestamp(r[0] / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
                 out[day] = float(r[4])  # close price
             return out
@@ -50,8 +60,8 @@ def fetch_daily_closes(symbol: str, limit: int = 1000):
     raise last_err
 
 
-def fetch_csv(csv_path: str):
-    print(f"Fetching real daily closes from Binance for {len(SYMBOLS)} assets (up to 1,000 days each)...")
+def fetch_csv(csv_path: str, mode: str = "prices"):
+    print(f"Fetching real closed daily closes from Binance for {len(SYMBOLS)} assets (mode={mode})...")
     series = {}
     for sym in SYMBOLS:
         try:
@@ -65,21 +75,42 @@ def fetch_csv(csv_path: str):
         print("error: could not fetch enough market series (check network access)", file=sys.stderr)
         sys.exit(1)
 
-    # Intersect dates common across all fetched assets
     common_days = sorted(set.intersection(*(set(d.keys()) for d in series.values())))
     assets = sorted(series.keys())
-    print(f"Aligned {len(common_days)} real trading days ({common_days[0]} -> {common_days[-1]}) x {len(assets)} assets.")
+    print(f"Aligned {len(common_days)} closed trading days ({common_days[0]} -> {common_days[-1]}) x {len(assets)} assets.")
 
-    # Normalize each asset to 100.0 on day 0 so L2 / Cosine treat all assets on a comparable scale!
-    day0 = common_days[0]
-    base_prices = {a: series[a][day0] for a in assets}
+    if mode == "returns":
+        # Regime feature vector: daily log-return (%) + 14-day rolling volatility (%) per asset
+        log_rets = {a: [] for a in assets}
+        for i in range(1, len(common_days)):
+            d_prev, d_cur = common_days[i - 1], common_days[i]
+            for a in assets:
+                p0, p1 = series[a][d_prev], series[a][d_cur]
+                log_rets[a].append(100.0 * math.log(max(p1, 1e-12) / max(p0, 1e-12)))
 
-    with open(csv_path, "w") as f:
-        f.write("date," + ",".join(assets) + "\n")
-        for day in common_days:
-            vals = [100.0 * series[a][day] / base_prices[a] for a in assets]
-            f.write(day + "," + ",".join(f"{v:.4f}" for v in vals) + "\n")
-    print(f"Wrote normalized real market CSV to {csv_path}\n")
+        win = 14
+        cols = [f"ret_{a}" for a in assets] + [f"vol14_{a}" for a in assets]
+        with open(csv_path, "w") as f:
+            f.write("date," + ",".join(cols) + "\n")
+            for idx in range(win - 1, len(common_days) - 1):
+                day = common_days[idx + 1]
+                r_vals = [log_rets[a][idx] for a in assets]
+                v_vals = []
+                for a in assets:
+                    w = log_rets[a][idx - win + 1 : idx + 1]
+                    mu = sum(w) / win
+                    var = sum((x - mu) ** 2 for x in w) / win
+                    v_vals.append(math.sqrt(var))
+                f.write(day + "," + ",".join(f"{v:.4f}" for v in (r_vals + v_vals)) + "\n")
+    else:
+        day0 = common_days[0]
+        base_prices = {a: series[a][day0] for a in assets}
+        with open(csv_path, "w") as f:
+            f.write("date," + ",".join(assets) + "\n")
+            for day in common_days:
+                vals = [100.0 * series[a][day] / base_prices[a] for a in assets]
+                f.write(day + "," + ",".join(f"{v:.4f}" for v in vals) + "\n")
+    print(f"Wrote real market CSV ({mode}) to {csv_path}\n")
 
 
 def analyze_csv(csv_path: str, dnad_path: str):
@@ -103,6 +134,7 @@ def analyze_csv(csv_path: str, dnad_path: str):
 
 def main():
     parser = argparse.ArgumentParser(description="Real-world crypto market demo for dnads CLI")
+    parser.add_argument("--mode", choices=["prices", "returns"], default="prices", help="Feature representation")
     parser.add_argument("--fetch-only", action="store_true", help="Only fetch market data into CSV")
     parser.add_argument("--analyze-only", action="store_true", help="Only run dnads analysis on existing CSV")
     parser.add_argument("--csv", default="/tmp/crypto_real.csv", help="Path to market CSV")
@@ -110,7 +142,7 @@ def main():
     args = parser.parse_args()
 
     if not args.analyze_only:
-        fetch_csv(args.csv)
+        fetch_csv(args.csv, mode=args.mode)
     if not args.fetch_only:
         analyze_csv(args.csv, args.out)
 

@@ -13,11 +13,23 @@ Using DNADS AdaptiveV2 via `python/dnads.py`:
 
 import os
 import random
+import resource
 import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 import dnads
+
+
+def current_rss_mib() -> float:
+    try:
+        with open("/proc/self/status", "r") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except OSError:
+        pass
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
 
 
 def main():
@@ -29,6 +41,7 @@ def main():
 
     print(f"=== Case #3: {n_branches:,} Branching States x {dim:,} Dims (Raw Dense = {raw_gib:.2f} GiB!) ===")
     rng = random.Random(2026)
+    rss_before = current_rss_mib()
 
     t0 = time.perf_counter()
     # Initialize base state (100K floats)
@@ -45,7 +58,11 @@ def main():
         child.set_batch(idxs, vals)
         versions.append(child)
     build_s = time.perf_counter() - t0
-    print(f"  Build {n_branches:,} branching states : {build_s:.2f} s ({n_branches / build_s:,.0f} forks/s)")
+    rss_after_build = current_rss_mib()
+    print(
+        f"  Build {n_branches:,} branching states : {build_s:.2f} s ({n_branches / build_s:,.0f} forks/s) "
+        f"| Process RSS: {rss_after_build:.1f} MiB (+{max(0.0, rss_after_build - rss_before):.1f} MiB)"
+    )
 
     # Exact 1-vs-50,000 Top-5 Cosine Search against an arbitrary external target vector!
     query = [((i * 1103515245 + 12345) & 0xFFFF) / 32768.0 - 1.0 for i in range(dim)]
@@ -66,7 +83,7 @@ def main():
     cent_ms = (time.perf_counter() - t3) * 1e3
     print(f"  Exact Centroid (50K x 100K)      : {cent_ms:.2f} ms (sample[0]={float(cent[0]):.5f})")
 
-    # Save DAG-deduplicated snapshot to disk & verify reload!
+    # Save DAG-deduplicated snapshot to disk & run sampled round-trip verification (50 random pairs + centroid)!
     t4 = time.perf_counter()
     nbytes = dnads.save_v2_snapshot(versions, snap_path)
     save_ms = (time.perf_counter() - t4) * 1e3
@@ -77,11 +94,22 @@ def main():
     os.remove(snap_path)
 
     assert len(reloaded) == n_branches
-    assert abs(reloaded[123].dot(reloaded[45678]) - versions[123].dot(versions[45678])) < 1e-9
+    n_checks = 50
+    for _ in range(n_checks):
+        a = rng.randrange(n_branches)
+        b = rng.randrange(n_branches)
+        assert abs(reloaded[a].dot(reloaded[b]) - versions[a].dot(versions[b])) < 1e-9
+        assert abs(reloaded[a].distance_squared(reloaded[b]) - versions[a].distance_squared(versions[b])) < 1e-9
+    cent_reloaded = dnads.exact_centroid(reloaded)
+    assert max(abs(float(cent[i]) - float(cent_reloaded[i])) for i in range(0, dim, 500)) < 1e-6
+
     snap_mib = nbytes / (1024 ** 2)
     ratio = (n_branches * dim * 4) / nbytes
     print(f"  Disk DAG Snapshot                : {snap_mib:.2f} MiB vs {raw_gib:.2f} GiB raw ({ratio:.1f}x smaller!)")
-    print(f"  Save / Reload + Checksum         : save={save_ms:.1f} ms | load={load_ms:.1f} ms (100% exact parity!)")
+    print(
+        f"  Save / Reload + Checksum         : save={save_ms:.1f} ms | load={load_ms:.1f} ms "
+        f"(sampled round-trip verified: {n_checks} random pairs + centroid exact)"
+    )
 
 
 if __name__ == "__main__":
