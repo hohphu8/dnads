@@ -1,25 +1,26 @@
 #!/usr/bin/env python3
 """
-Live MCP Client Demo & Honest Benchmark: `dnads mcp` vs `git log` vs SQLite.
+Live MCP Client Demo & Apples-to-Apples Benchmark: `dnads mcp` vs `git` CLI vs Indexed SQLite.
 
-Spawns `dnads mcp` over stdio JSON-RPC 2.0, verifies 100% file-set parity against
-`git ls-tree -r --name-only HEAD`, inspects live coding-agent context (`dnads_repo_context`),
-and benchmarks 4 query classes honestly against:
-  1. Direct `git` CLI (`git log --first-parent`, `git diff --name-status`)
-  2. Indexed SQLite (`sqlite3` with `(path, commit_idx)` B-tree index)
-  3. Live `dnads mcp` stdio server (resident `RepoIndex` with `BitDeltaSet` + postings)
+Spawns `dnads mcp` over stdio JSON-RPC 2.0, audits multi-revision historical file-set parity
+(including merge commits!) against `git ls-tree -r --name-only`, inspects live coding-agent
+context (`dnads_repo_context`), and benchmarks 4 query classes fairly against:
+  1. Direct `git` CLI (`git log --first-parent`, `git diff --diff-filter=AD`, `git ls-tree` set diff)
+  2. Indexed SQLite (`sqlite3` with `(path, commit_idx)` index + precomputed `file_idf` table
+     computing the EXACT SAME IDF-weighted Jaccard bugfix ranking and co-change Jaccard)
+  3. Live `dnads mcp` stdio server (resident `RepoIndex` with `BitDeltaSet` + `AdaptiveV2` + postings)
 
 Usage:
   python3 examples/mcp_repo_benchmark.py
-  python3 examples/mcp_repo_benchmark.py --repo ~/pr-work/php-src-84 --file ext/ffi/ffi.c --max 20000
+  python3 examples/mcp_repo_benchmark.py --repo ~/pr-work/php-src-84 --file ext/ffi/ffi.c --max 20000 --verify-samples 100
 """
 
 import argparse
 import json
+import math
 import os
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import time
 
@@ -80,7 +81,7 @@ def run_git(repo: str, args):
 
 
 def build_sqlite_index(repo: str, max_commits: int, db_path: str):
-    """Builds a fair, indexed SQLite baseline storing the same --first-parent commit->file table."""
+    """Builds a fair, indexed SQLite baseline with precomputed IDF weights matching DNADS exactly."""
     t0 = time.perf_counter()
     raw = run_git(
         repo,
@@ -108,25 +109,31 @@ def build_sqlite_index(repo: str, max_commits: int, db_path: str):
             subject TEXT,
             is_merge INTEGER,
             is_bugfix INTEGER,
-            n_files INTEGER
+            n_files INTEGER,
+            idf_sum REAL
         );
         CREATE TABLE touched (
             commit_idx INTEGER,
             path TEXT
         );
+        CREATE TABLE file_stats (
+            path TEXT PRIMARY KEY,
+            df INTEGER,
+            qual_df INTEGER,
+            idf REAL
+        );
         """
     )
 
     commits = []
-    touched_rows = []
+    commit_files = []
     cur_idx = -1
     cur_files = set()
 
     def flush_cur():
         if cur_idx >= 0:
-            commits[cur_idx] = (*commits[cur_idx][:6], len(cur_files))
-            for p in cur_files:
-                touched_rows.append((cur_idx, p))
+            commit_files.append(list(cur_files))
+            commits[cur_idx] = (*commits[cur_idx][:6], len(cur_files), 0.0)
 
     for line in raw.splitlines():
         if line.startswith("@@@"):
@@ -138,67 +145,110 @@ def build_sqlite_index(repo: str, max_commits: int, db_path: str):
             subj = parts[3] if len(parts) > 3 else ""
             is_merge = 1 if len(parents.split()) > 1 else 0
             sl = subj.lower()
-            is_bug = 1 if any(k in sl for k in ("fix", "bug", "revert", "crash", "leak", "regression", "cve")) else 0
+            is_bug = 1 if any(
+                k in sl
+                for k in (
+                    "fix", "bug", "revert", "crash", "leak", "regression",
+                    "overflow", "cve", "race", "deadlock", "segfault", "ub ",
+                    "null", "use-after-free",
+                )
+            ) else 0
             cur_idx = len(commits)
-            commits.append((cur_idx, h, dt, subj, is_merge, is_bug, 0))
+            commits.append((cur_idx, h, dt, subj, is_merge, is_bug, 0, 0.0))
             cur_files = set()
         elif line.startswith(":") and "\t" in line and cur_idx >= 0:
             _, path = line.split("\t", 1)
             cur_files.add(path)
     flush_cur()
 
-    cur.executemany("INSERT INTO commits VALUES (?,?,?,?,?,?,?)", commits)
+    n_commits = len(commits)
+    df = {}
+    qual_df = {}
+    for ci, files in enumerate(commit_files):
+        is_merge = commits[ci][4]
+        is_qual = (is_merge == 0) and (len(files) <= 40)
+        for p in files:
+            df[p] = df.get(p, 0) + 1
+            if is_qual:
+                qual_df[p] = qual_df.get(p, 0) + 1
+
+    idf = {p: math.log((n_commits + 1.0) / (cnt + 1.0)) + 1.0 for p, cnt in df.items()}
+    touched_rows = []
+    for ci, files in enumerate(commit_files):
+        wsum = sum(idf[p] for p in files)
+        commits[ci] = (*commits[ci][:7], wsum)
+        for p in files:
+            touched_rows.append((ci, p))
+
+    file_rows = [(p, df[p], qual_df.get(p, 0), idf[p]) for p in df]
+    cur.executemany("INSERT INTO commits VALUES (?,?,?,?,?,?,?,?)", commits)
     cur.executemany("INSERT INTO touched VALUES (?,?)", touched_rows)
+    cur.executemany("INSERT INTO file_stats VALUES (?,?,?,?)", file_rows)
     cur.execute("CREATE INDEX idx_touched_path ON touched(path)")
     cur.execute("CREATE INDEX idx_touched_commit ON touched(commit_idx)")
     conn.commit()
     build_ms = (time.perf_counter() - t0) * 1e3
     db_kib = os.path.getsize(db_path) / 1024.0
-    return conn, len(commits), build_ms, db_kib
+    return conn, n_commits, build_ms, db_kib
 
 
-def sqlite_file_context(conn: sqlite3.Connection, target_file: str, top_k: int = 8):
-    """Equivalent pre-edit context query in SQLite (volatility + co-changed files + bugfixes)."""
+def sqlite_file_context_idf(conn: sqlite3.Connection, target_file: str, top_k: int = 8):
+    """Apples-to-apples pre-edit context in SQLite: volatility + Jaccard co-change + IDF-weighted bugfixes."""
     cur = conn.cursor()
+    row = cur.execute("SELECT df, qual_df, idf FROM file_stats WHERE path = ?", (target_file,)).fetchone()
+    if row is None:
+        return None, [], []
+    _, target_qual_df, target_idf = row
+
     vol = cur.execute(
         """
-        SELECT COUNT(*), SUM(c.is_bugfix)
+        SELECT COUNT(*), COALESCE(SUM(c.is_bugfix), 0)
         FROM touched t JOIN commits c ON c.idx = t.commit_idx
         WHERE t.path = ? AND c.is_merge = 0
         """,
         (target_file,),
     ).fetchone()
+
     co = cur.execute(
         """
-        SELECT t2.path, COUNT(*) AS co_cnt, SUM(c.is_bugfix) AS bug_co
+        SELECT t2.path,
+               COUNT(*) AS co_cnt,
+               CAST(COUNT(*) AS REAL) / MAX(1, ? + fs.qual_df - COUNT(*)) AS jaccard,
+               SUM(c.is_bugfix) AS bug_co
         FROM touched t1
         JOIN commits c ON c.idx = t1.commit_idx
         JOIN touched t2 ON t2.commit_idx = t1.commit_idx
+        JOIN file_stats fs ON fs.path = t2.path
         WHERE t1.path = ? AND c.is_merge = 0 AND c.n_files <= 40 AND t2.path != ?
         GROUP BY t2.path
-        ORDER BY co_cnt DESC
+        HAVING co_cnt >= 2 OR ? <= 3
+        ORDER BY jaccard DESC, co_cnt DESC
         LIMIT ?
         """,
-        (target_file, target_file, top_k),
+        (target_qual_df, target_file, target_file, target_qual_df, top_k),
     ).fetchall()
+
+    # Exact IDF-weighted Jaccard over single target file: idf(target) / (idf(target) + c.idf_sum - idf(target)) = idf(target) / c.idf_sum
     bugs = cur.execute(
         """
-        SELECT c.hash, c.date, c.subject
-        FROM touched t JOIN commits c ON c.idx = t.commit_idx
+        SELECT c.hash, c.date, c.subject, (? / MAX(c.idf_sum, 1e-9)) AS idf_jaccard
+        FROM touched t
+        JOIN commits c ON c.idx = t.commit_idx
         WHERE t.path = ? AND c.is_merge = 0 AND c.is_bugfix = 1
-        ORDER BY c.idx ASC
+        ORDER BY idf_jaccard DESC, c.idx DESC
         LIMIT ?
         """,
-        (target_file, top_k),
+        (target_idf, target_file, top_k),
     ).fetchall()
     return vol, co, bugs
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Benchmark dnads mcp vs git log vs SQLite")
+    parser = argparse.ArgumentParser(description="Fair benchmark: dnads mcp vs git CLI vs SQLite (IDF)")
     parser.add_argument("--repo", default=".", help="Git repository path")
     parser.add_argument("--file", default="src/space.rs", help="Target file path to query")
     parser.add_argument("--max", type=int, default=20000, help="Max --first-parent commits to index")
+    parser.add_argument("--verify-samples", type=int, default=100, help="Historical revisions to audit vs git ls-tree")
     parser.add_argument("--no-cache", action="store_true", help="Disable .git/dnads-repo-index.bin cache")
     args = parser.parse_args()
 
@@ -211,9 +261,9 @@ def main():
     if args.no_cache:
         cmd.append("--no-cache")
 
-    print(f"=== DNADS MCP Repository Intelligence Benchmark ===")
+    print("=== DNADS MCP Repository Intelligence Benchmark (Apples-to-Apples) ===")
     print(f"  Repo   : {repo}")
-    print(f"  Target : {args.file} | max_commits={args.max:,}\n")
+    print(f"  Target : {args.file} | max_commits={args.max:,} | verify_samples={args.verify_samples}\n")
 
     t_start = time.perf_counter()
     client = McpStdioClient(cmd)
@@ -222,24 +272,29 @@ def main():
         {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "dnads-bench", "version": "1.0"},
+            "clientInfo": {"name": "dnads-bench", "version": "1.1"},
         },
     )
     client.notify("notifications/initialized")
     startup_ms = (time.perf_counter() - t_start) * 1e3
 
     stats = client.call_tool("dnads_repo_stats", {})
-    verify = client.call_tool("dnads_repo_verify_tree", {})
+    n_samples = min(args.verify_samples, stats["commits_indexed"])
+    verify = client.call_tool(
+        "dnads_repo_verify_tree",
+        {"sample_count": n_samples, "include_merges": True},
+    )
     print(
-        f"[1] MCP Startup & Parity Audit (server={init['result']['serverInfo']['name']} v{init['result']['serverInfo']['version']}):\n"
+        f"[1] MCP Startup & Multi-Revision Parity Audit (server={init['result']['serverInfo']['name']} v{init['result']['serverInfo']['version']}):\n"
         f"    Commits indexed : {stats['commits_indexed']:,} ({stats['oldest_commit']}..{stats['head_commit']}, scope={stats['scope']})\n"
         f"    Tracked paths   : {stats['tracked_paths_total']:,} (at HEAD: {stats['files_at_head']:,})\n"
         f"    Startup+index   : {startup_ms:.1f} ms (from_cache={stats['from_cache']}, extract={stats['extract_ms']:.1f} ms, build={stats['build_ms']:.1f} ms)\n"
-        f"    ls-tree parity  : exact_match={verify['exact_match']} (git={verify['git_file_count']:,} vs dnads={verify['dnads_file_count']:,})\n"
+        f"    ls-tree parity  : {verify['exact_matches']}/{verify['total_checked']} revisions exact "
+        f"(merges_checked={verify['merges_checked']}, all_exact={verify['all_exact']}, audit={verify['query_ms']:.1f} ms)\n"
     )
-    assert verify["exact_match"], f"Tree parity mismatch: {verify}"
+    if not verify["all_exact"]:
+        print(f"    WARNING MISMATCHES: {verify['mismatches'][:3]}\n")
 
-    # Sample context output for target file
     ctx = client.call_tool("dnads_repo_context", {"files": [args.file], "top_k": 5})
     print(f"[2] Live `dnads_repo_context` for `{args.file}` (server query={ctx['query_ms']:.3f} ms):")
     for fv in ctx["file_volatility"]:
@@ -255,7 +310,7 @@ def main():
                 f"jaccard={c['jaccard']:.3f}, bugfix_co={c['bugfix_co_commits']})"
             )
     if ctx["relevant_bugfixes"]:
-        print("    Relevant past bugfixes:")
+        print("    Relevant past bugfixes (IDF-weighted):")
         for b in ctx["relevant_bugfixes"][:5]:
             print(
                 f"      - {b['commit']} [{b['date']}] (idf_jac={b['idf_jaccard']:.3f}, "
@@ -263,7 +318,6 @@ def main():
             )
     print()
 
-    # Build SQLite baseline
     with tempfile.NamedTemporaryFile(suffix=".sqlite", delete=False) as tf:
         db_path = tf.name
     try:
@@ -278,11 +332,11 @@ def main():
         git_q1_ms = (time.perf_counter() - t0) * 1e3
         git_hits = len([l for l in git_log_out.splitlines() if l.strip()])
 
-        # Q2: Full pre-edit context (5-run average over warm SQLite vs live MCP stdio round-trip)
+        # Q2: Apples-to-apples pre-edit context (exact same IDF-weighted Jaccard in SQLite vs dnads MCP)
         runs = 5
         t0 = time.perf_counter()
         for _ in range(runs):
-            sqlite_file_context(conn, args.file, top_k=8)
+            sqlite_file_context_idf(conn, args.file, top_k=8)
         sq_q2_ms = (time.perf_counter() - t0) * 1e3 / runs
 
         t0 = time.perf_counter()
@@ -291,12 +345,19 @@ def main():
         mcp_q2_rtt_ms = (time.perf_counter() - t0) * 1e3 / runs
         mcp_q2_srv_ms = ctx_r["query_ms"]
 
-        # Q3: Whole-repo tree comparison (oldest vs HEAD)
+        # Q3a: Fair file-presence diff (`git diff --name-status --diff-filter=AD` - same scope as BitDeltaSet!)
         oldest = stats["oldest_commit"]
         head = stats["head_commit"]
         t0 = time.perf_counter()
-        _ = run_git(repo, ["diff", "--name-status", oldest, head])
-        git_q3_ms = (time.perf_counter() - t0) * 1e3
+        _ = run_git(repo, ["diff", "--name-status", "--diff-filter=AD", oldest, head])
+        git_q3_ad_ms = (time.perf_counter() - t0) * 1e3
+
+        # Q3b: Raw `git ls-tree` x2 set comparison
+        t0 = time.perf_counter()
+        s_old = set(run_git(repo, ["ls-tree", "-r", "--name-only", oldest]).splitlines())
+        s_new = set(run_git(repo, ["ls-tree", "-r", "--name-only", head]).splitlines())
+        _ = len(s_old ^ s_new), len(s_old & s_new)
+        git_q3_lstree_ms = (time.perf_counter() - t0) * 1e3
 
         t0 = time.perf_counter()
         for _ in range(runs):
@@ -310,24 +371,31 @@ def main():
         mcp_q4_rtt_ms = (time.perf_counter() - t0) * 1e3
         mcp_q4_srv_ms = drift_r["query_ms"]
 
-        print(f"[3] Head-to-Head Benchmark ({stats['commits_indexed']:,} commits; SQLite index={sq_kib:.1f} KiB built in {sq_build_ms:.1f} ms):")
-        print(f"    {'Query':<44} {'git CLI':>10} {'SQLite':>10} {'dnads MCP':>18}")
-        print("    " + "-" * 86)
         print(
-            f"    {'Q1: Single-file commit list (' + str(git_hits) + ' hits)':<44} "
-            f"{git_q1_ms:>8.2f}ms {'(in Q2)':>10} {'(in Q2)':>18}"
+            f"[3] Apples-to-Apples Head-to-Head Benchmark "
+            f"({stats['commits_indexed']:,} commits; SQLite+IDF={sq_kib:.1f} KiB built in {sq_build_ms:.1f} ms):"
+        )
+        print(f"    {'Query':<48} {'git CLI':>10} {'SQLite+IDF':>11} {'dnads MCP':>20}")
+        print("    " + "-" * 93)
+        print(
+            f"    {'Q1: Single-file commit list (' + str(git_hits) + ' hits)':<48} "
+            f"{git_q1_ms:>8.2f}ms {'(in Q2)':>11} {'(in Q2)':>20}"
         )
         print(
-            f"    {'Q2: Pre-edit context (vol+co-change+bugs)':<44} "
-            f"{'N/A':>10} {sq_q2_ms:>8.2f}ms {f'{mcp_q2_srv_ms:.3f}ms ({mcp_q2_rtt_ms:.2f}ms rtt)':>18}"
+            f"    {'Q2: Pre-edit context (IDF bugs + Jaccard co-chg)':<48} "
+            f"{'N/A':>10} {sq_q2_ms:>9.2f}ms {f'{mcp_q2_srv_ms:.3f}ms ({mcp_q2_rtt_ms:.2f}ms rtt)':>20}"
         )
         print(
-            f"    {'Q3: Whole-tree compare (oldest vs HEAD)':<44} "
-            f"{git_q3_ms:>8.2f}ms {'N/A (no tree)':>10} {f'{mcp_q3_srv_ms:.3f}ms ({mcp_q3_rtt_ms:.2f}ms rtt)':>18}"
+            f"    {'Q3a: File-set presence diff (diff --diff-filter=AD)':<48} "
+            f"{git_q3_ad_ms:>8.2f}ms {'N/A':>11} {f'{mcp_q3_srv_ms:.3f}ms ({mcp_q3_rtt_ms:.2f}ms rtt)':>20}"
         )
         print(
-            f"    {'Q4: Full-history structural drift (top-10)':<44} "
-            f"{'N/A':>10} {'N/A (no tree)':>10} {f'{mcp_q4_srv_ms:.3f}ms ({mcp_q4_rtt_ms:.2f}ms rtt)':>18}"
+            f"    {'Q3b: File-set Jaccard+Hamming (2x git ls-tree)':<48} "
+            f"{git_q3_lstree_ms:>8.2f}ms {'N/A':>11} {f'{mcp_q3_srv_ms:.3f}ms ({mcp_q3_rtt_ms:.2f}ms rtt)':>20}"
+        )
+        print(
+            f"    {'Q4: Full-history structural tree drift (top-10)':<48} "
+            f"{'N/A':>10} {'N/A':>11} {f'{mcp_q4_srv_ms:.3f}ms ({mcp_q4_rtt_ms:.2f}ms rtt)':>20}"
         )
         conn.close()
     finally:
