@@ -80,7 +80,7 @@ pub use lineage::{LineageBridge, LineageStats};
 pub use mcp::{McpConfig, McpServer};
 pub use repo_index::{
     CoChangedFile, CommitInfo, FileVolatility, RelatedCommit, RepoCompareReport, RepoContextReport,
-    RepoIndex, StructuralDrift, TreeVerifyReport,
+    RepoIndex, StructuralDrift, TreeSampleVerifyReport, TreeVerifyReport,
 };
 pub use space::{DnadsSpace, SpaceKind, SpacePayload, VersionMeta};
 pub use storage::{

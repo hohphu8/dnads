@@ -21,6 +21,7 @@ fn test_json_parser_roundtrip_and_unicode() {
 fn test_mcp_protocol_and_repo_tools_on_self() {
     let cfg = McpConfig {
         default_repo: Some(".".to_string()),
+        pinned_rev: None,
         max_commits: 200,
         use_cache: false,
         default_space: None,
@@ -87,6 +88,28 @@ fn test_mcp_protocol_and_repo_tools_on_self() {
         "DNADS tree must match git ls-tree 100%: {text}"
     );
 
+    // 4b. Multi-revision historical parity audit across 15 revisions
+    let multi_resp = srv
+        .handle_json_line(
+            r#"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"dnads_repo_verify_tree","arguments":{"sample_count":15,"include_merges":true}}}"#,
+        )
+        .unwrap();
+    let multi_j = parse_json(&multi_resp).unwrap();
+    let multi_text = multi_j
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_arr())
+        .and_then(|a| a.first())
+        .and_then(|item| item.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let multi_payload = parse_json(multi_text).unwrap();
+    assert_eq!(
+        multi_payload.get("all_exact").and_then(|v| v.as_bool()),
+        Some(true),
+        "multi-revision audit failed: {multi_text}"
+    );
+
     // 5. Repo context on `src/space.rs`
     let ctx_resp = srv
         .handle_json_line(
@@ -149,6 +172,7 @@ fn test_mcp_space_tools() {
 
     let cfg = McpConfig {
         default_repo: None,
+        pinned_rev: None,
         max_commits: 100,
         use_cache: false,
         default_space: Some(tmp.to_string_lossy().into_owned()),
@@ -179,4 +203,84 @@ fn test_mcp_space_tools() {
     assert_eq!(top_label, Some("v2"));
 
     let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn test_mcp_auto_refreshes_when_head_moves_and_supports_pinned_rev() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("dnads_mcp_refresh_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let run = |args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    };
+
+    run(&["init", "-q"]);
+    std::fs::write(dir.join("a.txt"), "v1\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-q", "-m", "initial commit"]);
+
+    let repo_str = dir.to_string_lossy().into_owned();
+    let cfg = McpConfig {
+        default_repo: Some(repo_str.clone()),
+        pinned_rev: None,
+        max_commits: 100,
+        use_cache: false,
+        default_space: None,
+    };
+    let mut srv = McpServer::new(cfg).unwrap();
+
+    let call_stats = |s: &mut McpServer| -> i64 {
+        let resp = s
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dnads_repo_stats","arguments":{}}}"#,
+            )
+            .unwrap();
+        let j = parse_json(&resp).unwrap();
+        let txt = j.get("result").unwrap().get("content").unwrap().as_arr().unwrap()[0]
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        let p = parse_json(txt).unwrap();
+        match p.get("commits_indexed") {
+            Some(dnads::mcp::Json::Int(n)) => *n,
+            other => panic!("unexpected stats: {other:?}"),
+        }
+    };
+
+    assert_eq!(call_stats(&mut srv), 1);
+
+    // Make a second commit while McpServer stays resident in RAM!
+    std::fs::write(dir.join("b.txt"), "v2\n").unwrap();
+    run(&["add", "b.txt"]);
+    run(&["commit", "-q", "-m", "fix: add b.txt"]);
+
+    // Must automatically detect moved HEAD and reload!
+    assert_eq!(call_stats(&mut srv), 2);
+
+    // Also test leak-free pinned_rev = HEAD~1 (must only see 1 commit!)
+    let pinned_cfg = McpConfig {
+        default_repo: Some(repo_str),
+        pinned_rev: Some("HEAD~1".to_string()),
+        max_commits: 100,
+        use_cache: false,
+        default_space: None,
+    };
+    let mut pinned_srv = McpServer::new(pinned_cfg).unwrap();
+    assert_eq!(call_stats(&mut pinned_srv), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

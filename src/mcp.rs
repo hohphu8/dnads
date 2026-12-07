@@ -385,6 +385,9 @@ fn j_str(s: impl Into<String>) -> Json {
 pub struct McpConfig {
     /// Default Git repository path (if any).
     pub default_repo: Option<String>,
+    /// Optional revision cutoff (e.g. `<commit>~1` for leak-free historical evaluation).
+    /// When `None`, tracks live `HEAD` and automatically refreshes whenever `HEAD` moves.
+    pub pinned_rev: Option<String>,
     /// Maximum `--first-parent` commits to index per repository.
     pub max_commits: usize,
     /// Whether to persist/load `<git-dir>/dnads-repo-index.bin`.
@@ -397,6 +400,7 @@ impl Default for McpConfig {
     fn default() -> Self {
         Self {
             default_repo: None,
+            pinned_rev: None,
             max_commits: 20_000,
             use_cache: true,
             default_space: None,
@@ -420,7 +424,8 @@ impl McpServer {
             spaces: HashMap::new(),
         };
         if let Some(ref repo) = cfg.default_repo {
-            let idx = RepoIndex::open(repo, cfg.max_commits, cfg.use_cache)?;
+            let rev = cfg.pinned_rev.as_deref().unwrap_or("HEAD");
+            let idx = RepoIndex::open_at_rev(repo, rev, cfg.max_commits, cfg.use_cache)?;
             srv.repos.insert(repo.clone(), idx);
         }
         if let Some(ref sp_path) = cfg.default_space {
@@ -442,9 +447,24 @@ impl McpServer {
             .and_then(|v| v.as_usize())
             .unwrap_or(self.cfg.max_commits);
 
-        if !self.repos.contains_key(&path) {
-            let idx = RepoIndex::open(&path, max_commits, self.cfg.use_cache)
-                .map_err(|e| format!("failed to open git repo `{path}`: {e}"))?;
+        let needs_reload = match self.repos.get(&path) {
+            None => true,
+            Some(existing) => {
+                if self.cfg.pinned_rev.is_some() {
+                    false
+                } else {
+                    match RepoIndex::current_head_hash(&path) {
+                        Ok(live_head) => live_head != existing.head_hash(),
+                        Err(_) => false,
+                    }
+                }
+            }
+        };
+
+        if needs_reload {
+            let rev = self.cfg.pinned_rev.as_deref().unwrap_or("HEAD");
+            let idx = RepoIndex::open_at_rev(&path, rev, max_commits, self.cfg.use_cache)
+                .map_err(|e| format!("failed to open git repo `{path}` at `{rev}`: {e}"))?;
             self.repos.insert(path.clone(), idx);
         }
         Ok(self.repos.get(&path).unwrap())
@@ -757,8 +777,51 @@ impl McpServer {
     }
 
     fn tool_repo_verify_tree(&mut self, args: &Json) -> Result<Json, String> {
-        let rev = args.get("rev").and_then(|v| v.as_str());
+        let sample_count = args.get("sample_count").and_then(|v| v.as_usize()).unwrap_or(1);
+        let include_merges = args
+            .get("include_merges")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         let idx = self.get_or_load_repo(args)?;
+        if sample_count > 1 {
+            let rep = idx
+                .verify_tree_sample(sample_count, include_merges)
+                .map_err(|e| e.to_string())?;
+            return Ok(j_obj(vec![
+                ("scope", j_str(rep.scope)),
+                ("total_checked", Json::Int(rep.total_checked as i64)),
+                ("merges_checked", Json::Int(rep.merges_checked as i64)),
+                ("exact_matches", Json::Int(rep.exact_matches as i64)),
+                ("all_exact", Json::Bool(rep.mismatches.is_empty())),
+                ("query_ms", Json::Float(rep.query_ms)),
+                (
+                    "mismatches",
+                    Json::Arr(
+                        rep.mismatches
+                            .into_iter()
+                            .map(|m| {
+                                j_obj(vec![
+                                    ("commit_hash", j_str(m.commit_hash)),
+                                    ("commit_idx", Json::Int(m.commit_idx as i64)),
+                                    ("git_file_count", Json::Int(m.git_file_count as i64)),
+                                    ("dnads_file_count", Json::Int(m.dnads_file_count as i64)),
+                                    (
+                                        "missing_in_dnads",
+                                        Json::Arr(m.missing_in_dnads.into_iter().map(j_str).collect()),
+                                    ),
+                                    (
+                                        "extra_in_dnads",
+                                        Json::Arr(m.extra_in_dnads.into_iter().map(j_str).collect()),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]));
+        }
+
+        let rev = args.get("rev").and_then(|v| v.as_str());
         let rep = idx.verify_tree(rev).map_err(|e| e.to_string())?;
         Ok(j_obj(vec![
             ("commit_hash", j_str(rep.commit_hash)),
@@ -1175,9 +1238,11 @@ fn tools_schema() -> Json {
         ),
         tool_def(
             "dnads_repo_verify_tree",
-            "Verify 100% file-set parity between DNADS BitDeltaSet and `git ls-tree -r --name-only` at a commit (default HEAD).",
+            "Verify 100% file-set parity between DNADS BitDeltaSet and `git ls-tree -r --name-only` at a commit (default HEAD) or across `sample_count` historical revisions including merge commits.",
             vec![
-                ("rev", prop_str("Optional commit hash/ref/index to audit (default HEAD).")),
+                ("rev", prop_str("Optional single commit hash/ref/index to audit (default HEAD, used when sample_count <= 1).")),
+                ("sample_count", prop_int("If > 1, audit this many revisions across history (HEAD, oldest, merge commits, and regular commits).")),
+                ("include_merges", prop_bool("Include merge commits in multi-revision sample audit (default true).")),
                 ("repo_path", prop_str("Optional repository path override.")),
             ],
             vec![],

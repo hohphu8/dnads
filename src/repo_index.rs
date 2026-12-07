@@ -202,6 +202,23 @@ pub struct TreeVerifyReport {
     pub extra_in_dnads: Vec<String>,
 }
 
+/// Multi-revision historical parity audit across random/evenly-spaced commits and merge commits.
+#[derive(Clone, Debug)]
+pub struct TreeSampleVerifyReport {
+    /// History scope used by the index.
+    pub scope: &'static str,
+    /// Total distinct revisions audited against `git ls-tree -r --name-only`.
+    pub total_checked: usize,
+    /// Number of audited revisions that were merge commits (`parents > 1`).
+    pub merges_checked: usize,
+    /// Number of audited revisions with 100% file-set parity.
+    pub exact_matches: usize,
+    /// Any mismatched revisions (empty when 100% parity holds across all samples).
+    pub mismatches: Vec<TreeVerifyReport>,
+    /// Total audit time in milliseconds.
+    pub query_ms: f64,
+}
+
 /// In-memory Git Repository Intelligence index backed by DNADS.
 pub struct RepoIndex {
     /// Repository root path.
@@ -352,17 +369,82 @@ fn build_derived_tables(
 }
 
 impl RepoIndex {
-    /// Opens or builds a `RepoIndex` for `repo` (up to `max_commits` along `--first-parent`).
+    /// Fast-path lookup of the current `HEAD` commit hash for `repo`.
+    ///
+    /// Reads `.git/HEAD` and its loose ref file directly (~20 us, zero subprocesses) when possible,
+    /// falling back to `git rev-parse --verify HEAD^{commit}` for packed refs or unusual layouts.
+    pub fn current_head_hash(repo: &str) -> io::Result<String> {
+        let dot_git = Path::new(repo).join(".git");
+        let git_dir_opt: Option<PathBuf> = if dot_git.is_dir() {
+            Some(dot_git)
+        } else if dot_git.is_file() {
+            fs::read_to_string(&dot_git)
+                .ok()
+                .and_then(|s| s.trim().strip_prefix("gitdir:").map(|p| p.trim().to_string()))
+                .map(|p| {
+                    let pb = PathBuf::from(p);
+                    if pb.is_absolute() {
+                        pb
+                    } else {
+                        Path::new(repo).join(pb)
+                    }
+                })
+        } else {
+            None
+        };
+
+        if let Some(gdir) = git_dir_opt
+            && let Ok(head_raw) = fs::read_to_string(gdir.join("HEAD"))
+        {
+            let head = head_raw.trim();
+            if let Some(ref_rel) = head.strip_prefix("ref:") {
+                let ref_path = gdir.join(ref_rel.trim());
+                if let Ok(h) = fs::read_to_string(ref_path) {
+                    let trimmed = h.trim();
+                    if trimmed.len() >= 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Ok(trimmed.to_string());
+                    }
+                }
+            } else if head.len() >= 40 && head.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok(head.to_string());
+            }
+        }
+        Ok(run_git(repo, &["rev-parse", "--verify", "HEAD^{commit}"])?
+            .trim()
+            .to_string())
+    }
+
+    /// Returns the full hash of the tip commit (`HEAD` or pinned `--at` rev) in this index.
+    pub fn head_hash(&self) -> &str {
+        self.commits.last().map(|c| c.hash.as_str()).unwrap_or("")
+    }
+
+    /// Opens or builds a `RepoIndex` for `repo` at `HEAD` (up to `max_commits` along `--first-parent`).
     ///
     /// When `use_cache` is true, loads from `<git-dir>/dnads-repo-index.bin` if `HEAD` and
     /// `max_commits` match, or writes the cache atomically after building.
     pub fn open(repo: &str, max_commits: usize, use_cache: bool) -> io::Result<Self> {
+        Self::open_at_rev(repo, "HEAD", max_commits, use_cache)
+    }
+
+    /// Opens or builds a `RepoIndex` strictly up to `rev` (e.g. `HEAD` or `<commit>~1` for
+    /// leak-free historical replay), indexing up to `max_commits` along `--first-parent`.
+    pub fn open_at_rev(
+        repo: &str,
+        rev: &str,
+        max_commits: usize,
+        use_cache: bool,
+    ) -> io::Result<Self> {
         let max_commits = max_commits.max(1);
         let gdir = git_dir_path(repo)?;
         let cache_path = gdir.join("dnads-repo-index.bin");
-        let head_hash = run_git(repo, &["rev-parse", "--verify", "HEAD^{commit}"])?
-            .trim()
-            .to_string();
+        let head_hash = if rev == "HEAD" {
+            Self::current_head_hash(repo)?
+        } else {
+            run_git(repo, &["rev-parse", "--verify", &format!("{rev}^{{commit}}")])?
+                .trim()
+                .to_string()
+        };
 
         if use_cache
             && let Some(cached) = Self::try_load_cache(repo, &cache_path, &head_hash, max_commits)
@@ -380,6 +462,7 @@ impl RepoIndex {
                 "-n",
                 &limit_str,
                 "--format=%H\t%P\t%as\t%an\t%s",
+                &head_hash,
             ],
         )?;
         let mut commits: Vec<CommitInfo> = log_meta
@@ -1105,6 +1188,92 @@ impl RepoIndex {
             exact_match,
             missing_in_dnads,
             extra_in_dnads,
+        })
+    }
+
+    /// Audits `sample_count` revisions distributed across the indexed history (always including
+    /// `HEAD`, oldest commit, and merge commits when `include_merges` is true) against
+    /// `git ls-tree -r --name-only <hash>`.
+    pub fn verify_tree_sample(
+        &self,
+        sample_count: usize,
+        include_merges: bool,
+    ) -> io::Result<TreeSampleVerifyReport> {
+        let t0 = Instant::now();
+        let n = self.commits.len();
+        let target = sample_count.clamp(1, n);
+        let mut chosen: Vec<usize> = Vec::with_capacity(target);
+        let mut seen: HashSet<usize> = HashSet::with_capacity(target);
+        fn push_idx(i: usize, n: usize, seen: &mut HashSet<usize>, chosen: &mut Vec<usize>) {
+            if i < n && seen.insert(i) {
+                chosen.push(i);
+            }
+        }
+
+        // Always include tip and oldest commit.
+        push_idx(n - 1, n, &mut seen, &mut chosen);
+        push_idx(0, n, &mut seen, &mut chosen);
+
+        if include_merges && chosen.len() < target {
+            let merge_indices: Vec<usize> = self
+                .commits
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.is_merge)
+                .map(|(i, _)| i)
+                .collect();
+            let merge_budget = ((target - chosen.len()) / 2).max(1).min(merge_indices.len());
+            if merge_budget > 0 && !merge_indices.is_empty() {
+                for k in 0..merge_budget {
+                    let pos = (k * merge_indices.len()) / merge_budget;
+                    push_idx(merge_indices[pos], n, &mut seen, &mut chosen);
+                    if chosen.len() >= target {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if chosen.len() < target {
+            let rem = target - chosen.len();
+            for k in 0..rem {
+                let idx = (k * n) / rem;
+                push_idx(idx, n, &mut seen, &mut chosen);
+                if chosen.len() >= target {
+                    break;
+                }
+            }
+            // Top off sequentially if stride collided with already-chosen indices.
+            for idx in 0..n {
+                if chosen.len() >= target {
+                    break;
+                }
+                push_idx(idx, n, &mut seen, &mut chosen);
+            }
+        }
+
+        let mut merges_checked = 0usize;
+        let mut exact_matches = 0usize;
+        let mut mismatches = Vec::new();
+        for idx in chosen {
+            if self.commits[idx].is_merge {
+                merges_checked += 1;
+            }
+            let rep = self.verify_tree(Some(&idx.to_string()))?;
+            if rep.exact_match {
+                exact_matches += 1;
+            } else {
+                mismatches.push(rep);
+            }
+        }
+
+        Ok(TreeSampleVerifyReport {
+            scope: "--first-parent",
+            total_checked: seen.len(),
+            merges_checked,
+            exact_matches,
+            mismatches,
+            query_ms: t0.elapsed().as_secs_f64() * 1e3,
         })
     }
 }

@@ -1759,6 +1759,10 @@ fn cmd_mcp(args: &[String]) {
                 i += 1;
                 cfg.default_repo = Some(args.get(i).unwrap_or_else(|| die("missing --repo")).clone());
             }
+            "--at" => {
+                i += 1;
+                cfg.pinned_rev = Some(args.get(i).unwrap_or_else(|| die("missing --at")).clone());
+            }
             "--space" => {
                 i += 1;
                 cfg.default_space = Some(args.get(i).unwrap_or_else(|| die("missing --space")).clone());
@@ -1812,7 +1816,7 @@ fn print_usage() {
          \x20 dnads gram       <space.dnad> [--last M | --versions a,b,c] [--metric cosine|dot|l2|jaccard] [--out matrix.csv]\n\
          \n\
          AI Agent MCP Server (stdio JSON-RPC 2.0):\n\
-         \x20 dnads mcp        [--repo <git-repo>] [--max N] [--space <space.dnad>] [--no-cache]"
+         \x20 dnads mcp        [--repo <git-repo>] [--at <rev>] [--max N] [--space <space.dnad>] [--no-cache]"
     );
 }
 
