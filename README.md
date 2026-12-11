@@ -1,6 +1,9 @@
 # dnads
 
 [![CI](https://github.com/hohphu8/dnads/actions/workflows/ci.yml/badge.svg)](https://github.com/hohphu8/dnads/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/dnads.svg)](https://crates.io/crates/dnads)
+[![Docs.rs](https://docs.rs/dnads/badge.svg)](https://docs.rs/dnads)
+[![License](https://img.shields.io/crates/l/dnads.svg)](LICENSE-MIT)
 
 An embedded analytics engine for evolving and branching data, built on Difference-Native Algebraic Data Structures in Rust (zero external dependencies).
 
@@ -13,7 +16,8 @@ The repository includes the library (`dnads`), the universal CLI and stdio MCP s
 `dnads` stores any evolving or branching dataset (time-series finance, ML features, simulation/agent trees, audience bitsets, or Git history) inside a self-contained `.dnad` space file and provides a shared set of exact query and analytics commands:
 
 ```bash
-RUSTFLAGS="-C target-cpu=native" cargo install --path . --bin dnads
+# Install the CLI + MCP server from crates.io (or add as a Rust library via `cargo add dnads`)
+RUSTFLAGS="-C target-cpu=native" cargo install dnads --bin dnads
 
 # 1. Create or import into a .dnad space (vector or bitset)
 dnads init       sim.dnad --kind vector --dim 10000 --label root
