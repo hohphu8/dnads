@@ -2,6 +2,21 @@
 
 All notable changes to `dnads` are recorded here.
 
+## [1.3.0] - 2026-12-11
+
+### Added
+- `dnads::repo_index` (`src/repo_index.rs`): persistent Git repository intelligence index combining `BitDeltaSet` whole-repo tree snapshots, `AdaptiveV2` churn footprints, and inverted file postings over `--first-parent` history (cached atomically in `.git/dnads-repo-index.bin`), with fast `.git/HEAD` change detection, `--at <rev>` leak-free history pinning, and multi-revision `ls-tree` parity auditing (including merge commits).
+- `dnads::mcp` (`src/mcp.rs`) & `dnads mcp` CLI subcommand: zero-dependency stdio JSON-RPC 2.0 Model Context Protocol (`2024-11-05`) server exposing 9 tools for AI coding agents (`dnads_repo_context`, `dnads_repo_compare`, `dnads_repo_drift`, `dnads_repo_stats`, `dnads_repo_verify_tree`, `dnads_space_stats`, `dnads_space_search`, `dnads_space_compare`, `dnads_space_anomaly`). Automatically refreshes when `HEAD` moves.
+- Integration test suite in `tests/mcp_correctness.rs` (UTF-8 JSON roundtrip, MCP lifecycle, multi-revision `ls-tree` parity, live `HEAD` auto-refresh, `--at <rev>` pinning, and `.dnad` space tools).
+- Runnable real-world demos and benchmarks in `examples/`:
+  - `examples/crypto_market_demo.py`: real closed Binance daily OHLCV history (`--mode prices|returns`) into `dnads` CLI.
+  - `examples/permission_time_machine.py`: enterprise IAM/RBAC policy time machine (1,500 deploys x 2,048 entitlements).
+  - `examples/agent_tree_50k.py`: 50,000 branching states x 100,000 dims (`18.6 GiB` raw -> `26.9 MiB` disk, `+98 MiB` RSS) with 50-pair sampled round-trip verification.
+  - `examples/audience_1m_bitset.py`: 50,000 versioned segments x 1,000,000 users (`5.8 GiB` raw -> `+59 MiB` RSS).
+  - `examples/mcp_repo_benchmark.py`: live stdio MCP client, 100-revision parity audit, and apples-to-apples SQLite+IDF and `git` CLI benchmark.
+  - `examples/eval_bug_localization.py`: leak-free 100-bugfix co-file localization evaluation (`<= fix~1` cutoff).
+- Cross-platform GitHub Release workflow (`.github/workflows/release.yml`) for prebuilt `dnads` and `dnads-git` binaries.
+
 ## [1.2.1] - 2026-12-05
 
 ### Security & Hardening

@@ -1790,7 +1790,7 @@ fn cmd_mcp(args: &[String]) {
 
 fn print_usage() {
     eprintln!(
-        "dnads - Universal Persistent Delta-Algebra CLI (v1.2)\n\
+        "dnads - Universal Persistent Delta-Algebra CLI (v{})\n\
          \n\
          Create & Import:\n\
          \x20 dnads init         <space.dnad> --kind vector|bitset --dim N [--cols a,b,c] [--fill V] [--label v0]\n\
@@ -1816,7 +1816,8 @@ fn print_usage() {
          \x20 dnads gram       <space.dnad> [--last M | --versions a,b,c] [--metric cosine|dot|l2|jaccard] [--out matrix.csv]\n\
          \n\
          AI Agent MCP Server (stdio JSON-RPC 2.0):\n\
-         \x20 dnads mcp        [--repo <git-repo>] [--at <rev>] [--max N] [--space <space.dnad>] [--no-cache]"
+         \x20 dnads mcp        [--repo <git-repo>] [--at <rev>] [--max N] [--space <space.dnad>] [--no-cache]",
+        env!("CARGO_PKG_VERSION")
     );
 }
 
@@ -1824,6 +1825,10 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         print_usage();
+        return;
+    }
+    if args[0] == "-V" || args[0] == "--version" {
+        println!("dnads {}", env!("CARGO_PKG_VERSION"));
         return;
     }
 
